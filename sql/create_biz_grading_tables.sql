@@ -28,6 +28,7 @@ CREATE TABLE IF NOT EXISTS biz_exam (
     exam_time DATETIME NULL COMMENT '考试时间',
     answer_key_path VARCHAR(255) NULL COMMENT '参考答案文件路径',
     blank_paper_path VARCHAR(255) NULL COMMENT '空白试卷文件路径',
+    blank_paper_json JSON NULL COMMENT '空白试卷解析结构缓存（大模型兜底结果）',
     creator_id BIGINT NOT NULL COMMENT '创建人，对应 users.id',
     PRIMARY KEY (id),
     KEY idx_biz_exam_subject (subject_id),

@@ -55,7 +55,8 @@ def init_db():
     from app.models.exam.biz_models import (  # noqa: F401
         BizAnswerFile, BizAnswerSheet, BizExam, BizExamPackage,
         BizExamGradingStandard, BizExamGradingStandardItem, BizExamGradingTemplate,
-        BizLocalExamPackage, BizLocalGradingRecord, BizSubject
+        BizLocalExamPackage, BizLocalGradingRecord, BizSubject,
+        BizSubjectTeacher, BizPackageUpload, BizCandidateAssignment,
     )
 
     # 初始化基础数据
@@ -69,6 +70,12 @@ def init_db():
     
     # 自动同步数据库模型和表结构
     sync_db_model()
+
+    # 业务表首次启动时由 sync_db_model 创建；随后再执行一次科目权限迁移，
+    # 以便无需等到第二次重启即可为历史科目补齐创建者授权。
+    from app.models.engine.migrations.V3_subject_teacher_assignments import run as migrate_subject_assignments
+    with get_db() as db:
+        migrate_subject_assignments(db)
     
     # 初始化分类数据
     init_category_data()
@@ -78,6 +85,10 @@ def init_db():
 
     # 初始化演示模块
     init_demo_modules()
+
+    # 初始化试卷文件夹解析 MCP 广场模块（不自动接入教师评分流程）
+    from app.models.engine.init_data import init_exam_folder_parser_module
+    init_exam_folder_parser_module()
 
     # 初始化管理员用户
     init_admin_users()

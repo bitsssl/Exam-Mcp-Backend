@@ -25,8 +25,11 @@ EXCEL_ANSWER_SUFFIXES = {".xlsx", ".xls"}
 DATABASE_ANSWER_SUFFIXES = {".mdf", ".ldf", ".bak", ".dmp", ".sql", ".db", ".dump"}
 DATABASE_ANSWER_KEYWORDS = ("BAK", "BACKUP", "DATABASE", "DB", "SQL", "MDF", "LDF")
 
-# 学号形态：6位以上数字 + 字母 + 数字（如 32A31001125A3230505 中的学号段）
-STUDENT_ID_PATTERN = re.compile(r"\d{6,}[A-Za-z]\d+")
+# 学号形态：<数字试卷前缀><字母><长数字学号>，可带一段"字母+数字"尾段。
+# 兼容 33A31003125A3301645（字母前 8 位数字）与 11A3102512611110102（字母前
+# 仅 2 位数字）两种卷型；\d+ 不设上限并由可选尾段一次吃满全串，避免
+# search 截到中间片段。
+STUDENT_ID_PATTERN = re.compile(r"\d+[A-Za-z]\d{6,}(?:[A-Za-z]\d+)?")
 
 ANSWER_SUPPORTING_KEYWORDS = (
     "answer",

@@ -1259,7 +1259,8 @@ class McpServiceManager:
 
             if self._running_services.get(service.service_uuid):
                 mcp_logger.info(f"服务 {service.service_uuid} 已存在，不重复创建")
-                raise ValueError("服务已存在，不重复创建")
+                # 已在运行时直接返回：重复启动不应把正常服务写成 error 状态
+                return
 
                 # --- 【关键手术：把下面这一整段全注释掉】 ---
                 # if not self._main_app:

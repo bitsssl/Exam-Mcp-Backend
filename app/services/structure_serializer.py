@@ -196,33 +196,31 @@ def enrichable_score(stem: str, answer: str, criteria: str) -> Optional[float]:
     return extract_max_score(stem, answer, criteria)
 
 
-def build_unified_paper(parsed_dir: Path, paper_id: str) -> Tuple[Optional[dict], List[str]]:
-    """按来源优先级构建 UnifiedPaper：答案卷 > 空白卷 > 考生文档反推。"""
+def build_unified_paper(parsed_dir: Path, paper_id: str,
+                        structure_source_override: str = None) -> Tuple[Optional[dict], List[str]]:
+    """按来源优先级构建 UnifiedPaper：答案卷 > 空白卷。
+
+    考生作答文件可能被改动，不能再把它们反推为空白试卷结构；没有
+    教师配置的空白卷/答案卷时，解析必须明确提示缺少结构来源。
+    structure_source_override：结构来源标记覆盖（如解析携带阅卷标准
+    结构快照时标记 paper_structure），仅改变报告展示，不影响结构内容。
+    """
     warnings: List[str] = []
     answer_key_path = parsed_dir / "answer-key.json"
     blank_path = parsed_dir / "blank-paper.json"
-    students_path = parsed_dir / "students.json"
 
     structure_source = None
     sections: List[dict] = []
     title = None
-    if answer_key_path.is_file():
-        doc = json.loads(answer_key_path.read_text(encoding="utf-8"))
-        sections, warnings = _questions_from_answer_key(doc)
-        structure_source = "answer_key"
-        title = str(doc.get("文档") or "") or None
-    if not sections and blank_path.is_file():
+    # 题目结构只由教师在考试管理中上传的空白试卷提供。答案卷用于
+    # 参考答案导入，不再作为题目结构来源，考生文件也不参与反推。
+    if blank_path.is_file():
         doc = json.loads(blank_path.read_text(encoding="utf-8"))
         sections, warnings = _questions_from_blank_paper(doc)
         structure_source = "blank_paper"
         title = str(doc.get("文档") or "") or None
-    if not sections and students_path.is_file():
-        students = json.loads(students_path.read_text(encoding="utf-8"))
-        sections, warnings = _questions_from_students(students)
-        structure_source = "student_documents"
-
     if not sections:
-        return None, warnings + ["无法构建题目结构（无答案卷/空白卷/考生文档）"]
+        return None, warnings + ["无法构建题目结构：请在考试管理中上传空白试卷（或答案卷）"]
 
     paper = {
         "schemaVersion": "1.0",
@@ -230,7 +228,7 @@ def build_unified_paper(parsed_dir: Path, paper_id: str) -> Tuple[Optional[dict]
         "title": title,
         "subject": None,
         "totalScore": None,
-        "structureSource": structure_source,
+        "structureSource": structure_source_override or structure_source,
         "sections": sections,
     }
     return paper, warnings
@@ -321,22 +319,33 @@ def build_parse_report(manifest_result: dict, paper: Optional[dict],
         1 for c in candidates for w in c.get("warnings") or [] if "未在试卷结构中找到" in w
     )
 
-    # 空文件夹考生明细：前端目录清单登记、但服务器上没有文件目录的考生
-    manifest_candidate_ids = set()
+    # 空文件夹考生明细：Manifest 中登记了考生目录，但目录内没有作答文件。
+    # 不能用内容解析候选与 Manifest 的差集：有文件但 Word 解析失败
+    # 的考生也会落在差集中，并不代表其文件夹为空。
     resolved = ((manifest.get("candidates") or {}).get("resolved") or [])
-    manifest_candidate_ids = {str(item.get("candidateId") or "") for item in resolved}
-    empty_folder_candidates: List[str] = []
-    if manifest_candidate_ids:
-        empty_folder_candidates = [
-            c.get("candidateId") for c in candidates
-            if c.get("candidateId") and c.get("candidateId") not in manifest_candidate_ids
-        ]
+    empty_folder_candidates = [
+        str(item.get("candidateId") or "")
+        for item in resolved
+        if item.get("isBlank") and str(item.get("candidateId") or "").strip()
+    ]
+    all_candidate_ids = {
+        str(candidate.get("candidateId") or "").strip()
+        for candidate in candidates
+        if str(candidate.get("candidateId") or "").strip()
+    }
+    all_candidate_ids.update(empty_folder_candidates)
+    blank_candidate_ids = {
+        str(candidate.get("candidateId") or "").strip()
+        for candidate in candidates
+        if candidate.get("isBlank") and str(candidate.get("candidateId") or "").strip()
+    }
+    blank_candidate_ids.update(empty_folder_candidates)
 
     return {
         "schemaVersion": "1.0",
         "summary": {
-            "candidateCount": len(candidates),
-            "blankCandidateCount": sum(1 for c in candidates if c.get("isBlank")),
+            "candidateCount": len(all_candidate_ids) if all_candidate_ids else len(candidates),
+            "blankCandidateCount": len(blank_candidate_ids),
             "questionCount": question_count,
             "structureSource": (paper or {}).get("structureSource"),
             "matchedLayout": diagnostics.get("matchedLayout"),
@@ -364,7 +373,8 @@ def build_parse_report(manifest_result: dict, paper: Optional[dict],
 # ==================== 序列化入口 ====================
 
 def serialize_package(package_root, paper: str = "", output_dir=None,
-                      known_answer_key: str = None, known_blank_paper: str = None) -> dict:
+                      known_answer_key: str = None, known_blank_paper: str = None,
+                      structure_source: str = None) -> dict:
     """对一个包目录执行结构序列化，产出四份 JSON（双写，不改动旧产物）。
 
     Args:
@@ -374,6 +384,8 @@ def serialize_package(package_root, paper: str = "", output_dir=None,
         output_dir: 输出目录，默认 package_root/parsed/。
         known_answer_key / known_blank_paper: 上传表单明确指定的答案卷/
             空白卷相对路径，显式指定优先于文件名关键词猜测。
+        structure_source: 结构来源标记覆盖（解析携带阅卷标准结构快照时
+            传 paper_structure，报告中展示为快照来源）。
 
     Returns:
         {"status", "written": [...], "report": 解析报告, "error": 失败原因}
@@ -393,7 +405,8 @@ def serialize_package(package_root, paper: str = "", output_dir=None,
         if students_path.is_file():
             students = json.loads(students_path.read_text(encoding="utf-8"))
 
-        paper_struct, paper_warnings = build_unified_paper(source_parsed_dir, paper_id)
+        paper_struct, paper_warnings = build_unified_paper(source_parsed_dir, paper_id,
+                                                           structure_source_override=structure_source)
         known_ids = None
         if paper_struct:
             known_ids = {q["questionId"] for s in paper_struct["sections"] for q in s["questions"]}

@@ -6,21 +6,24 @@ import importlib.util
 import inspect
 import json
 import os
+import subprocess
 import re
 import shutil
 import threading
+import tempfile
 import zipfile
 from urllib.parse import quote
 
-from sqlalchemy import func, inspect as sqlalchemy_inspect, or_, select, text
+from sqlalchemy import delete, func, inspect as sqlalchemy_inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
+from sqlalchemy.orm import defer
 from starlette.responses import FileResponse, JSONResponse
 from starlette.requests import Request
 from starlette.routing import Route
 
 from app.core.config import settings
 from app.models.engine import engine, get_db
-from app.models.exam.biz_models import BizAnswerFile, BizAnswerSheet, BizExam, BizExamGradingStandard, BizExamGradingStandardItem, BizExamGradingTemplate, BizExamGradingTask, BizExamPackage, BizLocalExamPackage, BizLocalGradingRecord, BizSubject
+from app.models.exam.biz_models import BizAnswerFile, BizAnswerSheet, BizCandidateAssignment, BizExam, BizExamGradingStandard, BizExamGradingStandardItem, BizExamGradingTemplate, BizExamGradingTask, BizExamPackage, BizLocalExamPackage, BizLocalGradingRecord, BizSubject, BizSubjectTeacher, BizPackageUpload
 from app.models.modules.users import User
 from app.models.modules.mcp_modules import McpModule
 from app.models.modules.mcp_services import McpService
@@ -28,24 +31,43 @@ from app.services.mcp_service.service_manager import service_manager
 from app.services.file_role_recognition import (
     ANSWER_SUPPORTING_KEYWORDS,
     BLANK_SUPPORTING_KEYWORDS,
+    EXCEL_ANSWER_SUFFIXES,
     STUDENT_ID_PATTERN as STUDENT_DOCUMENT_ID_PATTERN,
     detect_upload_type as _detect_upload_type,
     is_answer_supporting_document as _is_answer_supporting_document,
     is_blank_supporting_document as _is_blank_supporting_document,
     is_student_answer_document as _is_student_answer_document,
+    path_contains_student_id as _path_contains_student_id,
 )
 from app.services.paper_structure_builder import (
     enrich_reference_answers_with_max_score,
     parse_blank_paper,
 )
 from app.services.structure_serializer import serialize_package
-from app.services.package_structure_recognition import infer_paper_prefix, recognize_package_structure
+from app.services.package_structure_recognition import extract_student_id, infer_paper_prefix, recognize_package_structure
 from app.services.teacher_scoring_document_parser import (
     IMAGE_SUFFIXES as DOCUMENT_IMAGE_SUFFIXES,
     WORD_SUFFIXES as DOCUMENT_WORD_SUFFIXES,
     is_temporary_word_file,
     process_package_documents,
     process_reference_document,
+)
+from app.services.grading_context import build_grading_context, create_legacy_answer_workspace
+from app.services.candidate_assignment_pipeline import (
+    load_candidate_assignments_artifact,
+    parse_candidate_assignments,
+    persist_candidate_assignments,
+)
+from app.services.assignment_strategies import (
+    LEGACY_STRATEGY,
+    MCP_STRATEGY,
+    normalize_strategy,
+    resolve_exam_strategy,
+)
+from app.services.candidate_assignment_store import (
+    assignment_to_dict,
+    delete_candidate_assignments,
+    list_candidate_assignments,
 )
 from app.utils.logging import mcp_logger
 from app.utils.response import error_response, success_response
@@ -58,6 +80,48 @@ ZIP_MEMBER_BATCH_SIZE = 100
 DB_INSERT_BATCH_SIZE = 100
 LOCAL_PACKAGE_STAGE_DIR = Path(settings.MCP_BASE_DIR) / "data" / "teacher_scoring" / "local-package-staging"
 LOCAL_PACKAGE_DATA_DIR = Path(settings.MCP_BASE_DIR) / "data" / "teacher_scoring" / "local-packages"
+
+
+def _parsed_package_name(package_name: str, *, parsed_at: datetime | None = None) -> str:
+    """为每次解析生成可区分的展示名称，保留教师上传的原始名称。"""
+    base_name = str(package_name or "试卷包").strip() or "试卷包"
+    timestamp = (parsed_at or datetime.now()).strftime("%Y-%m-%d %H:%M:%S")
+    return f"{base_name}（解析于 {timestamp}）"
+
+
+def _display_parsed_package_name(package_name: str, created_at: datetime | None) -> str:
+    """兼容旧记录：列表展示时也补上该次解析时间。"""
+    name = str(package_name or "试卷包").strip() or "试卷包"
+    if "（解析于 " in name:
+        return name
+    return _parsed_package_name(name, parsed_at=created_at)
+
+
+def _effective_local_package_student_count(db, package_id: int, stored_count) -> int:
+    """返回试卷包当前可用于阅卷的考生数。
+
+    旧解析记录的 ``student_count`` 可能来自文档解析结果（例如 33A
+    只有 28 份可读文档），而题目归属解析已经识别出完整的考生集合。
+    归属表是阅卷任务的统一口径；没有归属记录的普通试卷包继续使用
+    原字段，避免改变旧解析器的行为。
+    """
+    try:
+        package_id = int(package_id)
+    except (TypeError, ValueError):
+        package_id = 0
+    if package_id:
+        assignment_count = db.scalar(
+            select(func.count(BizCandidateAssignment.assignment_id)).where(
+                BizCandidateAssignment.local_package_id == package_id,
+                BizCandidateAssignment.status.in_(("success", "partial")),
+            )
+        )
+        if assignment_count is not None and int(assignment_count) > 0:
+            return int(assignment_count)
+    try:
+        return max(0, int(stored_count or 0))
+    except (TypeError, ValueError):
+        return 0
 # 答案卷/空白卷关键词与学号正则已收敛至 file_role_recognition（第二步改造），
 # 经顶部 import 以原名称继续暴露。
 
@@ -100,9 +164,36 @@ def _current_teacher(request: Request):
     user = getattr(request.state, "user", None)
     if not user:
         return None, error_response("未登录", code=401, http_status_code=401)
-    # 管理员与普通用户共用评分工作台能力；业务记录仍按 user_id 隔离，
-    # 所以管理员访问时只会读写管理员账号自己创建的科目、考试和试卷包。
     return user, None
+
+
+def _subject_access_condition(user_id):
+    """管理员查看全部科目；教师只能访问明确分配给自己的科目。"""
+    admin = select(User.id).where(User.id == int(user_id), User.is_admin.is_(True)).exists()
+    assigned = select(BizSubjectTeacher.assignment_id).where(
+        BizSubjectTeacher.subject_id == BizSubject.subject_id,
+        BizSubjectTeacher.teacher_id == int(user_id),
+    ).exists()
+    return or_(admin, assigned)
+
+
+def _is_admin_condition(user_id):
+    return select(User.id).where(User.id == int(user_id), User.is_admin.is_(True)).exists()
+
+
+def _record_access_condition(model, user_id, subject_id_column=None):
+    """业务行按所属科目分配授权；没有科目字段的任务回退到创建者授权。"""
+    conditions = [_is_admin_condition(user_id)]
+    subject_column = subject_id_column or getattr(model, "subject_id", None)
+    if subject_column is not None:
+        conditions.append(subject_column.in_(
+            select(BizSubjectTeacher.subject_id).where(BizSubjectTeacher.teacher_id == int(user_id))
+        ))
+    else:
+        creator_column = getattr(model, "creator_id", None)
+        if creator_column is not None:
+            conditions.append(creator_column == int(user_id))
+    return or_(*conditions)
 
 
 def _subject_to_dict(subject: BizSubject):
@@ -166,6 +257,7 @@ def _grading_standard_to_dict(standard: BizExamGradingStandard):
         "creator_id": standard.creator_id,
         "version_no": standard.version_no,
         "standard_items": standard_items,
+        "paper_structure_json": getattr(standard, "paper_structure_json", None),
         "remark": standard.remark,
         "created_at": (
             standard.created_at.strftime("%Y-%m-%d %H:%M:%S")
@@ -208,7 +300,7 @@ def _grading_standard_item_to_dict(item: BizExamGradingStandardItem):
     }
 
 
-def _normalize_standard_item_payload(item, index=1):
+def _normalize_standard_item_payload(item, index=1, allow_incomplete=False):
     if not isinstance(item, dict):
         raise ValueError(f"grading standard item {index} format invalid")
     question_no = str(item.get("question_no") or "").strip()
@@ -218,7 +310,7 @@ def _normalize_standard_item_payload(item, index=1):
         raise ValueError(f"grading standard item {index} missing question_no")
     if not question_type:
         raise ValueError(f"grading standard item {index} missing question_type")
-    if not mcp_service_id:
+    if not mcp_service_id and not allow_incomplete:
         raise ValueError(f"grading standard item {index} missing mcp_service_id")
     question_version_no = _to_int_or_none(item.get("question_version_no")) or 1
     if question_version_no < 1:
@@ -252,6 +344,42 @@ def _standard_item_matches_payload(row: BizExamGradingStandardItem, item):
         and (row.mcp_params or {}) == (item.get("mcp_params") or {})
     )
 
+
+def _standard_item_content_signature(item):
+    """Return the versioned content of one question, excluding identity/version fields."""
+    if not isinstance(item, dict):
+        return ""
+    payload = {
+        "question_no": str(item.get("question_no") or "").strip(),
+        "question_type": str(item.get("question_type") or "").strip(),
+        "mcp_service_id": str(item.get("mcp_service_id") or "").strip(),
+        "mcp_service_name": str(item.get("mcp_service_name") or "").strip(),
+        "question_text": str(item.get("question_text") or "").strip(),
+        "reference_answer": str(item.get("reference_answer") or "").strip(),
+        "grading_criteria": str(item.get("grading_criteria") or "").strip(),
+        "mcp_params": item.get("mcp_params") if isinstance(item.get("mcp_params"), dict) else {},
+        "max_score": str(item.get("max_score") if item.get("max_score") is not None else ""),
+        "remark": str(item.get("remark") or "").strip(),
+    }
+    return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _assign_question_versions(normalized_items, latest_items):
+    """Keep unchanged question versions and increment only changed questions."""
+    previous_by_question = {
+        str(item.get("question_no") or ""): item
+        for item in (latest_items or [])
+        if isinstance(item, dict)
+    }
+    for item in normalized_items:
+        previous = previous_by_question.get(str(item.get("question_no") or ""))
+        if previous is None:
+            item["question_version_no"] = 1
+        elif _standard_item_content_signature(previous) == _standard_item_content_signature(item):
+            item["question_version_no"] = _to_int_or_none(previous.get("question_version_no")) or 1
+        else:
+            item["question_version_no"] = (_to_int_or_none(previous.get("question_version_no")) or 1) + 1
+
 def _standard_items_equivalent(existing_items, normalized_items):
     """比对两组标准题目内容是否完全一致（忽略 item_id 与版本来源字段），用于避免生成内容重复的版本。"""
     existing_list = list(existing_items or [])
@@ -267,7 +395,9 @@ def _standard_items_equivalent(existing_items, normalized_items):
             str(item.get("question_text") or ""),
             str(item.get("reference_answer") or ""),
             str(item.get("grading_criteria") or ""),
-            int(item.get("question_version_no") or 0),
+            # 题目版本号是按内容链推导的衍生值（见 _assign_question_versions），
+            # 不参与内容等价比较：否则“重复保存相同内容”会因版本号被解析
+            # 重置而误判为有变化，生成内容完全相同的重复版本。
             json.dumps(item.get("mcp_params") or {}, sort_keys=True, ensure_ascii=False, default=str),
             _to_decimal_or_none(item.get("max_score")),
         )
@@ -395,7 +525,7 @@ def _resolve_all_standard_items_for_versions(db, standards, subject_id, exam_id,
         .where(
             BizExamGradingStandardItem.subject_id == subject_id,
             BizExamGradingStandardItem.exam_id == exam_id,
-            BizExamGradingStandardItem.creator_id == int(user_id),
+            _record_access_condition(BizExamGradingStandardItem, user_id),
         )
         .order_by(
             BizExamGradingStandardItem.standard_id.asc(),
@@ -505,6 +635,33 @@ def _ensure_grading_task_schema():
         raise
 
 
+_grading_record_schema_ready = False
+
+
+def _ensure_grading_record_schema():
+    """为已有评分记录表补齐 needs_manual（需人工复核标记）字段，进程内只执行一次。"""
+    global _grading_record_schema_ready
+    if _grading_record_schema_ready:
+        return
+    try:
+        inspector = sqlalchemy_inspect(engine)
+        if not inspector.has_table("biz_local_grading_record"):
+            BizLocalGradingRecord.__table__.create(bind=engine, checkfirst=True)
+            _grading_record_schema_ready = True
+            return
+        existing = {item["name"] for item in inspector.get_columns("biz_local_grading_record")}
+        if "needs_manual" not in existing:
+            with engine.begin() as connection:
+                connection.execute(text(
+                    "ALTER TABLE biz_local_grading_record ADD COLUMN needs_manual TINYINT NOT NULL DEFAULT 0"
+                ))
+                mcp_logger.info("评分记录表已补齐 needs_manual 字段")
+        _grading_record_schema_ready = True
+    except Exception as exc:
+        mcp_logger.error(f"补齐评分记录表 needs_manual 字段失败: {exc}")
+        raise
+
+
 def _local_package_file_url(package: BizLocalExamPackage, relative_path: str) -> str:
     path_text = str(relative_path or "").replace("\\", "/").lstrip("/")
     return (
@@ -562,20 +719,37 @@ def _local_package_to_dict(package: BizLocalExamPackage):
         file_path = copied.get("storage_path") or relative_path
         copied["url"] = _local_package_file_url(package, file_path)
         image_manifest.append(copied)
+    # 33A 的考生集合以 MCP 归属解析结果为准。历史试卷包可能仍保存着
+    # 旧文档解析得到的较小 student_count，这里读取已落盘的归属产物，
+    # 让详情页和后续报告立即反映真实考生数，无需重新上传试卷包。
+    student_count = package.student_count
+    assignment_result = load_candidate_assignments_artifact(
+        _resolve_local_package_storage_root(package)
+    )
+    if isinstance(assignment_result, dict) and str(assignment_result.get("paperCode") or "").upper() == "33A":
+        assignment_summary = assignment_result.get("summary") or {}
+        assignment_count = assignment_summary.get("assignedCandidateCount")
+        if assignment_count is None:
+            assignment_count = assignment_summary.get("candidateCount")
+        if assignment_count is not None:
+            try:
+                student_count = int(assignment_count)
+            except (TypeError, ValueError):
+                pass
     return {
         "local_package_id": package.local_package_id,
         "package_id": f"local_{package.local_package_id}",
         "subject_id": package.subject_id,
         "exam_id": package.exam_id,
         "creator_id": package.creator_id,
-        "package_name": package.package_name,
+        "package_name": _display_parsed_package_name(package.package_name, package.created_at),
         "package_fingerprint": package.package_fingerprint,
         "quick_fingerprint": package.quick_fingerprint,
         "file_fingerprint": package.file_fingerprint,
         "folder_name": package.folder_name,
         "json_file_name": package.json_file_name,
         "json_file_size": package.json_file_size,
-        "student_count": package.student_count,
+        "student_count": student_count,
         "image_count": package.image_count,
         "word_document_count": package.word_document_count,
         "total_file_size": package.total_file_size,
@@ -602,6 +776,105 @@ def _local_package_to_dict(package: BizLocalExamPackage):
         ),
         "isLocal": True,
     }
+
+
+_exam_blank_paper_column_ready = False
+
+
+def _ensure_exam_blank_paper_column():
+    """为已有考试表补齐空白卷结构缓存列（biz_exam.blank_paper_json），进程内只执行一次。"""
+    global _exam_blank_paper_column_ready
+    if _exam_blank_paper_column_ready:
+        return
+    try:
+        inspector = sqlalchemy_inspect(engine)
+        existing = (
+            {item["name"] for item in inspector.get_columns("biz_exam")}
+            if inspector.has_table("biz_exam")
+            else set()
+        )
+        if "blank_paper_json" not in existing:
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE biz_exam ADD COLUMN blank_paper_json JSON NULL"))
+                mcp_logger.info("考试表已补齐 blank_paper_json 字段")
+        _exam_blank_paper_column_ready = True
+    except Exception as exc:
+        mcp_logger.error(f"补齐考试表 blank_paper_json 字段失败: {exc}")
+
+
+_standard_structure_column_ready = False
+
+
+def _ensure_grading_standard_structure_column():
+    """为阅卷标准表补齐结构快照列（biz_exam_grading_standard.paper_structure_json），进程内只执行一次。"""
+    global _standard_structure_column_ready
+    if _standard_structure_column_ready:
+        return
+    try:
+        inspector = sqlalchemy_inspect(engine)
+        existing = (
+            {item["name"] for item in inspector.get_columns("biz_exam_grading_standard")}
+            if inspector.has_table("biz_exam_grading_standard")
+            else set()
+        )
+        if "paper_structure_json" not in existing:
+            with engine.begin() as connection:
+                connection.execute(text("ALTER TABLE biz_exam_grading_standard ADD COLUMN paper_structure_json JSON NULL"))
+                mcp_logger.info("阅卷标准表已补齐 paper_structure_json 字段")
+        _standard_structure_column_ready = True
+    except Exception as exc:
+        mcp_logger.error(f"补齐阅卷标准表 paper_structure_json 字段失败: {exc}")
+
+
+def _save_exam_blank_paper_cache(exam_id, value: dict) -> None:
+    """把大模型兜底解析出的空白卷结构缓存到考试行，避免每次读取都重新解析。"""
+    try:
+        _ensure_exam_blank_paper_column()
+        with get_db() as db:
+            db.execute(
+                update(BizExam)
+                .where(BizExam.id == int(exam_id))
+                .values(blank_paper_json=value)
+            )
+            db.commit()
+    except Exception as exc:
+        mcp_logger.warning(f"缓存考试空白卷结构失败: {exc}")
+
+
+def _bound_exam_blank_paper_json(exam: BizExam):
+    """读取当前考试绑定的空白试卷结构。
+
+    试卷包必须使用它所属 subject/exam 的空白试卷，不能复用其他试卷包缓存。
+    这里只返回解析后的结构元数据，解析图片仍由试卷包图片接口按需提供。
+
+    优先读考试行缓存（大模型兜底结果开销大，只在写入时缓存一次）；
+    未命中再解析文件，规则解析出空结构且大模型兜底成功时回写缓存。
+    """
+    cached = getattr(exam, "blank_paper_json", None)
+    if isinstance(cached, dict) and cached.get("大题"):
+        return cached
+    blank_path_text = str(getattr(exam, "blank_paper_path", "") or "").strip()
+    if not blank_path_text:
+        return None
+    base_dir = Path(settings.MCP_BASE_DIR).resolve()
+    candidate = (base_dir / blank_path_text).resolve()
+    try:
+        candidate.relative_to(base_dir)
+    except ValueError:
+        return None
+    if not candidate.is_file():
+        return None
+    try:
+        with tempfile.TemporaryDirectory(prefix="blank-paper-read-") as temp_dir:
+            parsed = parse_blank_paper(candidate, Path(temp_dir))
+        value = parsed.get("blank_paper_json") if isinstance(parsed, dict) else None
+        value = value if isinstance(value, dict) else None
+        if value and isinstance(parsed, dict) and parsed.get("parser_mode") == "llm_fallback":
+            _save_exam_blank_paper_cache(exam.id, value)
+        return value
+    except Exception as exc:
+        mcp_logger.warning(f"读取考试绑定空白试卷结构失败: {exc}")
+        return None
 
 
 def _expected_reference_questions_from_package(
@@ -672,17 +945,18 @@ def _find_supporting_word_document(root: Path, preferred_name: str | None = None
     return candidates[0] if candidates else None
 
 
-def _grading_record_to_dict(record: BizLocalGradingRecord, creator_name: str = ""):
+def _grading_record_to_dict(record: BizLocalGradingRecord, creator_name: str = "", include_raw: bool = True):
     # 兼容早期试阅记录：当时只保存了 MCP 原始结果，没有把分数和评语
     # 归一化到独立字段。读取时即时补齐，避免教师必须重新试阅。
+    raw_result = record.mcp_raw_json if include_raw else None
     fallback_score = (
-        _extract_result_score(record.mcp_raw_json)
-        if record.score is None
+        _extract_result_score(raw_result)
+        if record.score is None and include_raw
         else None
     )
     fallback_comment = (
-        _extract_result_comment(record.mcp_raw_json)
-        if not record.grading_desc
+        _extract_result_comment(raw_result)
+        if not record.grading_desc and include_raw
         else None
     )
     return {
@@ -714,7 +988,8 @@ def _grading_record_to_dict(record: BizLocalGradingRecord, creator_name: str = "
         "question_text": record.question_text,
         "answer_text": record.answer_text,
         "image_name": record.image_name,
-        "mcp_raw_json": record.mcp_raw_json,
+        "needs_manual": int(getattr(record, "needs_manual", 0) or 0),
+        **({"mcp_raw_json": raw_result} if include_raw else {}),
         "is_trial": record.is_trial,
         "round_note": record.round_note,
         "round_starred": bool(record.round_starred),
@@ -855,6 +1130,27 @@ def _parse_json_dict(value):
         return {}
 
 
+def _validate_service_configuration(module, service):
+    """校验新版服务表声明的必填配置，不把密钥值写入错误信息。"""
+    schema = _parse_json_dict(getattr(module, "config_schema", None))
+    configured = _parse_json_dict(getattr(service, "config_params", None)) if service else {}
+    missing = []
+    # module:<id> 形式表示直接使用内置模块。此类模块可能通过运行环境
+    # 提供密钥，不能因为没有 McpService 行就误判为缺少服务配置。
+    if isinstance(schema, dict) and service is not None:
+        for key, definition in schema.items():
+            if isinstance(definition, dict) and definition.get("required"):
+                if configured.get(key) in (None, ""):
+                    missing.append(str(key))
+    if missing:
+        raise ValueError(f"评分服务缺少配置：{', '.join(missing)}")
+    if isinstance(schema, dict):
+        for key, definition in schema.items():
+            if configured.get(key) in (None, "") and isinstance(definition, dict) and "default" in definition:
+                configured[key] = definition.get("default")
+    return configured
+
+
 def _resolve_grading_service(db, service_uuid):
     service = None
     if service_uuid:
@@ -945,6 +1241,40 @@ def _clamp_score_result(result, max_score, multi_service=False):
     return result
 
 
+def _normalize_handoff_scoring_result(result):
+    """Keep handoff failures and manual reviews out of automatic score totals."""
+    if not isinstance(result, dict):
+        return result
+    grading = result.get("grading")
+    forensics = result.get("forensics")
+    score_data = result.get("score_data")
+    failed = (
+        result.get("status") == "error"
+        or result.get("score_error")
+        or (isinstance(grading, dict) and
+            (grading.get("status") == "error" or grading.get("score_error")))
+        or (isinstance(forensics, dict) and forensics.get("decision") == "parse_error")
+    )
+    manual = result.get("status") == "manual" or result.get("part3_manual")
+    if not failed and not manual:
+        return result
+    if failed:
+        result["status"] = "error"
+        result["score_error"] = True
+    else:
+        result["status"] = "manual"
+        result["part3_manual"] = True
+    for target in (result, score_data, grading):
+        if isinstance(target, dict):
+            target.pop("score", None)
+            target.pop("total_score", None)
+    if isinstance(score_data, dict):
+        score_data["status"] = result["status"]
+        if failed:
+            score_data["score_error"] = True
+    return result
+
+
 def _normalize_result_question_no(value):
     text = str(value or "").strip()
     if text.upper().startswith("Q"):
@@ -998,6 +1328,8 @@ def _result_key_matches_question(key, question_no, index=None):
 def _extract_sub_question_result(result, question_no, index=None, total_count=None):
     """从一次大题评分结果中取出指定小题结果，兼容常见 MCP 返回结构。"""
     normalized = _parse_result_json(result)
+    if isinstance(normalized, dict) and normalized.get("status") in {"error", "manual"}:
+        return normalized
     target_question_no = _normalize_result_question_no(question_no)
     if not target_question_no:
         return normalized
@@ -1025,6 +1357,59 @@ def _extract_sub_question_result(result, question_no, index=None, total_count=No
                             "comment": parsed_value,
                         }
                 return parsed_value
+
+        # Some grading services split one sub-question into score points and
+        # return keys such as ``Q1.1(1)`` / ``Q1.1(2)``. Treat these as parts of
+        # the requested question, then combine their scores instead of falling
+        # back to the parent result (which would lose the sub-question score).
+        compact_target = re.sub(r"\s+", "", target_question_no)
+        component_pattern = re.compile(
+            rf"^(?:q)?{re.escape(compact_target)}[\(\[（【]\d+[\)\]）】]$",
+            flags=re.IGNORECASE,
+        )
+        component_values = [
+            (key, _parse_result_json(value))
+            for key, value in mapping.items()
+            if component_pattern.fullmatch(re.sub(r"\s+", "", str(key or "")))
+        ]
+        if component_values:
+            component_scores = []
+            component_comments = []
+            for _, component in component_values:
+                score = None
+                comment = None
+                if isinstance(component, dict):
+                    score = _extract_result_score(component)
+                    comment = _extract_result_comment(component)
+                elif isinstance(component, (int, float)) and not isinstance(component, bool):
+                    score = _to_result_score(component)
+                elif isinstance(component, str):
+                    score_match = re.match(r"\s*(-?\d+(?:\.\d+)?)\s*分", component)
+                    fraction_match = re.match(
+                        r"\s*(-?\d+(?:\.\d+)?)\s*/\s*\d+(?:\.\d+)?",
+                        component,
+                    )
+                    if score_match:
+                        score = _to_decimal_or_none(score_match.group(1))
+                    elif fraction_match:
+                        score = _to_decimal_or_none(fraction_match.group(1))
+                    comment = component.strip() or None
+                if score is not None:
+                    component_scores.append(score)
+                if comment:
+                    component_comments.append(comment)
+
+            combined = {
+                "question_no": target_question_no,
+                "comment": "\n".join(component_comments) or None,
+            }
+            # Only sum when every returned part has a numeric score. A partial
+            # sum would look like a complete grade while silently omitting a
+            # component whose response could not be interpreted.
+            if len(component_scores) == len(component_values):
+                combined["score"] = sum(component_scores)
+            return combined
+
         for key in ("results", "question_results", "scores", "score_data", "data", "result"):
             value = _parse_result_json(mapping.get(key))
             if isinstance(value, dict):
@@ -1217,6 +1602,31 @@ def _resolve_grading_image_path(student_no, media_path, base_media_folder):
     return None
 
 
+def _collect_candidate_folder_paths(input_root: Path, paper: str = "") -> list[str]:
+    """只收集试卷布局中的直接考生目录，避免把工程子目录误识别为考生。
+
+    支持 input/<考生>/... 和 input/<试卷>/<考生>/... 两种现有布局。
+    目录内部的 KS、Unity、Library 等子目录不再参与学号识别；空考生目录
+    由上传阶段保存的目录清单提供，因此同样会被保留。
+    """
+    if not input_root.is_dir():
+        return []
+    result: set[str] = set()
+    for first_level in sorted(input_root.iterdir(), key=lambda item: item.name.lower()):
+        if not first_level.is_dir() or first_level.name.upper() == "KS":
+            continue
+        if extract_student_id(first_level.name, paper):
+            result.add(first_level.relative_to(input_root).as_posix())
+            continue
+        # 第一层通常是试卷目录（如 33A）；只检查它的直接子目录。
+        for candidate_dir in sorted(first_level.iterdir(), key=lambda item: item.name.lower()):
+            if not candidate_dir.is_dir() or candidate_dir.name.upper() == "KS":
+                continue
+            if extract_student_id(candidate_dir.name, paper):
+                result.add(candidate_dir.relative_to(input_root).as_posix())
+    return sorted(result, key=lambda item: (item.count("/"), item.lower()))
+
+
 def _rewrite_multimodal_content(content, local_image_path):
     """Convert unsupported image data URLs to a local image path.
 
@@ -1318,14 +1728,18 @@ def _execute_evaluate_paper(
     answer_images=None,
     setup_sql=None,
     adaptation_rules=None,
+    grading_context=None,
+    mcp_params=None,
 ):
     if not module or not module.code:
         raise ValueError("所选MCP没有可执行代码")
 
     code = module.code
-    config_params = _parse_json_dict(getattr(service, "config_params", None)) if service else {}
+    config_params = _validate_service_configuration(module, service)
     if "${" in code and config_params:
         code = service_manager.replace_config_params(code, config_params)
+    if re.search(r"(?<!\\)\$\{[A-Za-z_][A-Za-z0-9_]*\}", code):
+        raise ValueError("评分服务配置未完整生效，请先补齐服务配置")
     # 模块内 ChatTongyi 等模型依赖 DASHSCOPE_API_KEY 环境变量，
     # 服务配置里 api/api_key/DASHSCOPE_API_KEY 任一字段都视为模型 key，
     # 且配置值优先于进程已有变量，避免其他服务遗留的失效 key 污染本次评阅
@@ -1335,6 +1749,9 @@ def _execute_evaluate_paper(
         or (config_params or {}).get("DASHSCOPE_API_KEY")
         or ""
     ).strip()
+    grading_context = dict(grading_context or {})
+    if module.id in {30, 32, 36, 37}:
+        grading_context["handoff_module_id"] = module.id
     if configured_api_key:
         os.environ["DASHSCOPE_API_KEY"] = configured_api_key
     code = _inject_max_score_prompt(code, question_text, answer_text, max_score, multi_service=multi_service)
@@ -1392,7 +1809,11 @@ def _execute_evaluate_paper(
             answer_images=answer_images,
             setup_sql=setup_sql,
             adaptation_rules=adaptation_rules,
+            grading_context=grading_context,
+            mcp_params=mcp_params,
         )
+        if module.id in {30, 32, 36, 37}:
+            result = _normalize_handoff_scoring_result(result)
         return _clamp_score_result(result, max_score, multi_service=multi_service)
     finally:
         try:
@@ -1448,55 +1869,161 @@ def _call_grading_function(
     answer_images=None,
     setup_sql=None,
     adaptation_rules=None,
+    grading_context=None,
+    mcp_params=None,
 ):
     """按评分函数签名映射统一评分上下文，兼容文本、SQL和图片评分模板。"""
     question_content, reference_answer, scoring_rubric = _split_grading_context(question_text)
-    # 需要遍历考生提交文件（如第四大题项目文件夹）的模块，优先传真实答案目录
-    effective_answer_folder = str(answer_folder) if answer_folder else base_media_folder
+    context = dict(grading_context) if isinstance(grading_context, dict) else {}
+    handoff_module_id = context.get("handoff_module_id")
+    combined_creative = bool(context.get("handoff_combined_creative"))
+    configured_params = dict(mcp_params) if isinstance(mcp_params, dict) else {}
+    reference_answer = str(context.get("reference_answer") or reference_answer)
+    scoring_rubric = str(context.get("scoring_rubric") or scoring_rubric)
+    if combined_creative:
+        scoring_rubric = ""
+    # 题目级文件是新版服务的唯一文件输入。兼容旧字段时也只传主文件，
+    # 绝不把整个考生目录作为 student_answer_path/folder_path 传入。
+    primary_answer_file = str(context.get("primary_answer_file") or "")
+    answer_file_paths = context.get("answer_file_paths") or []
+    signature = inspect.signature(grading_func)
+    directory_parameter_names = {"student_answer_path", "answer_folder_path", "folder_path"}
+    needs_directory_workspace = (
+        handoff_module_id == 36
+        or (
+            handoff_module_id not in {30, 32, 36, 37}
+            and bool(directory_parameter_names.intersection(signature.parameters))
+        )
+    )
+    legacy_workspace = None
+    if needs_directory_workspace:
+        legacy_workspace = create_legacy_answer_workspace(
+            context,
+            settings.MCP_BASE_DIR,
+            student_no=student_no,
+        )
+    if handoff_module_id == 36 and legacy_workspace:
+        directory_answer_path = str(legacy_workspace / str(student_no).strip() / "KS")
+    elif handoff_module_id in {30, 36, 37}:
+        directory_answer_path = str(context.get("legacy_answer_folder") or primary_answer_file)
+    else:
+        directory_answer_path = str(legacy_workspace or primary_answer_file)
+    if handoff_module_id in {30, 36, 37} and directory_answer_path:
+        if not os.path.isdir(directory_answer_path):
+            directory_answer_path = str(Path(directory_answer_path).parent)
+    if handoff_module_id in {30, 36, 37} and not directory_answer_path:
+        directory_answer_path = str(answer_folder or "")
+    if handoff_module_id in {30, 36, 37} and not directory_answer_path:
+        directory_answer_path = str(base_media_folder or "")
+    if handoff_module_id == 36 and legacy_workspace:
+        answer_base_media_folder = str(legacy_workspace)
+    elif handoff_module_id == 36 and os.path.isdir(directory_answer_path):
+        answer_base_media_folder = directory_answer_path
+    else:
+        answer_base_media_folder = base_media_folder
+    answer_images_list = context.get("answer_images") or []
+    if not answer_images_list and isinstance(answer_images, dict):
+        answer_images_list = [
+            image
+            for images in answer_images.values()
+            if isinstance(images, list)
+            for image in images
+        ]
+    effective_media_path = media_path or (answer_images_list[0] if answer_images_list else "")
+    if handoff_module_id == 30 and directory_answer_path:
+        effective_media_path = directory_answer_path
+    if handoff_module_id == 36 and directory_answer_path:
+        effective_media_path = directory_answer_path
+    if handoff_module_id == 32:
+        effective_media_path = str(
+            primary_answer_file or context.get("legacy_answer_folder")
+            or effective_media_path
+        )
+        if not os.path.exists(effective_media_path):
+            effective_media_path = str(
+                context.get("legacy_answer_folder") or base_media_folder or ""
+            )
     values = {
         "student_id": student_no,
         "student_no": student_no,
+        "question_no": "" if combined_creative else context.get("question_no") or "",
         "question_text": question_content,
         "question_content": question_content,
         "question_stem": question_content,
         "stem": question_content,
         "question": question_content,
-        "answer_text": answer_text,
-        "student_answer": answer_text,
-        "student_sql": answer_text,
+        "answer_text": context.get("answer_text") or answer_text,
+        "student_answer": context.get("student_answer") or answer_text,
+        "student_sql": context.get("student_sql") or context.get("answer_text") or answer_text,
         "student_code": answer_text,
         "student_text": answer_text,
-        "reference_answer": reference_answer,
+        "reference_answer": context.get("reference_answer") or reference_answer,
         "key_concept": reference_answer,
         "key_concepts": reference_answer,
         "expected_answer": reference_answer,
         "standard_answer": reference_answer,
-        "reference_sql": reference_answer,
-        "reference_code": reference_answer,
-        "scoring_rubric": scoring_rubric,
-        "scoring_rubrics": scoring_rubric,
-        "rubric": scoring_rubric,
-        "rubrics": scoring_rubric,
-        "grading_criteria": scoring_rubric,
-        "criteria": scoring_rubric,
-        "setup_sql": setup_sql or "",
-        "adaptation_rules": adaptation_rules or "",
+        "reference_sql": context.get("reference_sql") or context.get("reference_answer") or reference_answer,
+        "reference_code": context.get("reference_code") or context.get("reference_answer") or reference_answer,
+        "scoring_rubric": "" if combined_creative else context.get("scoring_rubric") or scoring_rubric,
+        "scoring_rubrics": context.get("scoring_rubrics") or context.get("scoring_rubric") or scoring_rubric,
+        "rubric": context.get("rubric") or context.get("scoring_rubric") or scoring_rubric,
+        "rubrics": context.get("rubrics") or context.get("scoring_rubric") or scoring_rubric,
+        "grading_criteria": context.get("grading_criteria") or context.get("scoring_rubric") or scoring_rubric,
+        "criteria": context.get("criteria") or context.get("scoring_rubric") or scoring_rubric,
+        "setup_sql": setup_sql or configured_params.get("setup_sql") or "",
+        "adaptation_rules": adaptation_rules or configured_params.get("adaptation_rules") or "",
         "max_score": max_score,
         "full_score": max_score,
         "total_score": max_score,
-        "media_path": media_path,
-        "base_media_folder": base_media_folder,
-        "student_answer_path": effective_answer_folder,
-        "answer_folder_path": effective_answer_folder,
-        # 数字媒体第二大题等模块以 folder_path 作为考生答案目录形参
-        "folder_path": effective_answer_folder,
+        "media_path": effective_media_path,
+        "base_media_folder": answer_base_media_folder,
+        "student_answer_path": directory_answer_path,
+        "answer_folder_path": directory_answer_path,
+        "folder_path": directory_answer_path,
         # 大题各小题的作答截图（题号 -> 绝对路径列表），供图片取证/存在性评分模块使用
         "answer_images_json": (
-            json.dumps(answer_images, ensure_ascii=False)
-            if isinstance(answer_images, dict) and answer_images else "{}"
+            context.get("answer_images_json")
+            or (json.dumps(answer_images, ensure_ascii=False)
+                if isinstance(answer_images, dict) and answer_images
+                else "{}")
         ),
+        "answer_files_json": context.get("answer_files_json") or "[]",
+        "answer_file_paths_json": context.get("answer_file_paths_json") or json.dumps(answer_file_paths, ensure_ascii=False),
+        "answer_file_types_json": context.get("answer_file_types_json") or "[]",
+        "actual_ir_json": context.get("actual_ir_json") or "",
+        "sub_question_config": context.get("sub_question_config") or "{}",
+        "visual_rubric": context.get("visual_rubric") or scoring_rubric,
+        "api_key": (
+            configured_params.get("api_key")
+            or configured_params.get("api")
+            or configured_params.get("DASHSCOPE_API_KEY")
+            or ""
+        ),
+        "primary_answer_file": primary_answer_file,
+        "answer_files": context.get("answer_files") or [],
+        "answer_file_paths": answer_file_paths,
     }
-    signature = inspect.signature(grading_func)
+    # mcp_params 中的教师配置按同名函数参数注入；运行时身份、文件和
+    # 考生作答字段由平台生成，不能被标准配置覆盖。
+    protected_runtime_keys = {
+        "student_id", "student_no", "answer_text", "student_answer", "student_sql",
+        "student_code", "student_text", "media_path", "base_media_folder",
+        "student_answer_path", "answer_folder_path", "folder_path", "answer_files",
+        "answer_files_json", "answer_file_paths", "answer_file_paths_json",
+        "answer_file_types_json", "actual_ir_json", "primary_answer_file",
+        "answer_images", "answer_images_json", "sub_question_config", "visual_rubric",
+    }
+    values.update({
+        key: value
+        for key, value in configured_params.items()
+        if value is not None and key not in protected_runtime_keys
+    })
+    if combined_creative:
+        values["question_no"] = ""
+        values["scoring_rubric"] = ""
+        values["max_score"] = None
+        values["sub_question_config"] = {}
+        values["question_text"] = ""
     call_kwargs = {}
     missing = []
     accepts_kwargs = any(
@@ -1509,12 +2036,14 @@ def _call_grading_function(
             inspect.Parameter.VAR_KEYWORD,
         ):
             continue
-        if name in values:
+        if name in values and values[name] not in (None, ""):
             call_kwargs[name] = values[name]
         elif parameter.default is inspect.Parameter.empty:
             missing.append(name)
 
     if missing:
+        if legacy_workspace is not None:
+            shutil.rmtree(legacy_workspace, ignore_errors=True)
         raise ValueError(
             f"评分函数 {getattr(grading_func, '__name__', 'unknown')} "
             f"缺少无法自动映射的参数: {', '.join(missing)}"
@@ -1523,39 +2052,54 @@ def _call_grading_function(
     if accepts_kwargs:
         for name, value in values.items():
             call_kwargs.setdefault(name, value)
-    return grading_func(**call_kwargs)
+    try:
+        return grading_func(**call_kwargs)
+    finally:
+        if legacy_workspace is not None:
+            shutil.rmtree(legacy_workspace, ignore_errors=True)
 
 
 def _split_grading_context(question_text):
     """从统一题目文本中提取题目、参考答案和评分标准。"""
     text = str(question_text or "").strip()
-    marker_match = re.search(r"\n\n【[^】]+】\n", text)
-    if not marker_match:
+    # 页面组装的单题标准标题前可能只有一个换行；批量合并的大题还可能
+    # 包含多个标准块。解析时按标题块切分，不依赖固定的空行数。
+    marker_pattern = re.compile(r"(?:^|\r?\n)【[^】]+】\r?\n")
+    marker_matches = list(marker_pattern.finditer(text))
+    if not marker_matches:
         return text, "", ""
 
-    question_content = text[:marker_match.start()].strip()
-    standard_text = text[marker_match.end():].strip()
-    reference_match = re.search(
-        r"参考答案：(?P<reference>.*?)(?=\n评分标准：|$)",
-        standard_text,
-        flags=re.DOTALL,
-    )
-    rubric_match = re.search(r"评分标准：(?P<rubric>.*)$", standard_text, flags=re.DOTALL)
-    reference_answer = reference_match.group("reference").strip() if reference_match else ""
-    scoring_rubric = rubric_match.group("rubric").strip() if rubric_match else ""
-    return question_content, reference_answer, scoring_rubric
+    question_content = text[:marker_matches[0].start()].strip()
+    references = []
+    rubrics = []
+    for index, marker in enumerate(marker_matches):
+        block_end = marker_matches[index + 1].start() if index + 1 < len(marker_matches) else len(text)
+        block = text[marker.end():block_end].strip()
+        reference_match = re.search(
+            r"(?:^|\r?\n)参考答案：(?P<reference>.*?)(?=(?:\r?\n)评分标准：|$)",
+            block,
+            flags=re.DOTALL,
+        )
+        rubric_match = re.search(r"(?:^|\r?\n)评分标准：(?P<rubric>.*)$", block, flags=re.DOTALL)
+        reference = reference_match.group("reference").strip() if reference_match else ""
+        rubric = rubric_match.group("rubric").strip() if rubric_match else ""
+        if reference:
+            references.append(reference)
+        if rubric:
+            rubrics.append(rubric)
+    return question_content, "\n\n".join(references), "\n\n".join(rubrics)
 
 
-def _load_standard_item_mcp_params(db, standard_id, question_no, question_version_no=None):
-    """按评阅标准项查 mcp_params（如 SQL 评分的 setup_sql 建表语句）。
+def _load_standard_item(db, standard_id, question_no, question_version_no=None):
+    """加载指定题号和版本的评阅标准项。
 
     先精确匹配题号；匹配不到时按大题号/首小题别名再试一次。
     """
     if not standard_id:
-        return {}
+        return None
     normalized = _normalize_result_question_no(question_no)
     if not normalized:
-        return {}
+        return None
     candidates = [normalized]
     if "." in normalized:
         candidates.append(normalized.split(".", 1)[0])
@@ -1571,16 +2115,80 @@ def _load_standard_item_mcp_params(db, standard_id, question_no, question_versio
             ).scalars().all()
         except Exception as exc:
             mcp_logger.error(f"查询评分标准项失败: standard_id={standard_id}, question_no={candidate}, error={str(exc)}")
-            return {}
+            return None
         if not rows:
             continue
         if question_version_no:
             matched = [row for row in rows if int(row.question_version_no or 0) == int(question_version_no)]
             rows = matched or rows
-        row = sorted(rows, key=lambda item: int(item.question_version_no or 0))[-1]
-        params = row.mcp_params if isinstance(row.mcp_params, dict) else {}
-        return params
-    return {}
+        return sorted(rows, key=lambda item: int(item.question_version_no or 0))[-1]
+    return None
+
+
+def _resolve_grading_version_metadata(db, user_id, subject_id, exam_id, standard_id, question_no):
+    """Resolve the selected standard snapshot and question version server-side.
+
+    The browser sends these fields for display, but the standard ID is the
+    authoritative reference. This prevents stale or ambiguous client version
+    values from being written to grading results.
+    """
+    standard_id = _to_int_or_none(standard_id)
+    subject_id = _to_int_or_none(subject_id)
+    exam_id = _to_int_or_none(exam_id)
+    if not standard_id or not subject_id or not exam_id:
+        return None
+
+    standard = db.execute(
+        select(BizExamGradingStandard).where(
+            BizExamGradingStandard.standard_id == standard_id,
+            BizExamGradingStandard.subject_id == subject_id,
+            BizExamGradingStandard.exam_id == exam_id,
+            _record_access_condition(BizExamGradingStandard, user_id),
+        )
+    ).scalar_one_or_none()
+    if not standard:
+        return None
+
+    item_map = _load_standard_items(db, [standard])
+    items = item_map.get(standard_id) or _ensure_list_payload(standard.standard_items)
+    normalized_question_no = _normalize_result_question_no(question_no)
+    item = next(
+        (
+            candidate for candidate in items
+            if isinstance(candidate, dict)
+            and _normalize_result_question_no(candidate.get("question_no")) == normalized_question_no
+        ),
+        None,
+    )
+    if item is None and "." in normalized_question_no:
+        parent_question_no = normalized_question_no.split(".", 1)[0]
+        item = next(
+            (
+                candidate for candidate in items
+                if isinstance(candidate, dict)
+                and _normalize_result_question_no(candidate.get("question_no")) == parent_question_no
+            ),
+            None,
+        )
+    return (
+        _to_int_or_none(standard.version_no),
+        _to_int_or_none(item.get("question_version_no")) if item else None,
+    )
+
+
+def _resolved_standard_label(question_no, standard_version_no, question_version_no, fallback=""):
+    if standard_version_no and question_version_no:
+        return (
+            f"题号 {_normalize_result_question_no(question_no)} / "
+            f"阅卷标准 V{standard_version_no} / 本题 V{question_version_no}"
+        )
+    return fallback
+
+
+def _load_standard_item_mcp_params(db, standard_id, question_no, question_version_no=None):
+    """按评阅标准项读取 MCP 参数（如 SQL 评分的 setup_sql）。"""
+    item = _load_standard_item(db, standard_id, question_no, question_version_no)
+    return item.mcp_params if item and isinstance(item.mcp_params, dict) else {}
 
 
 def _extract_setup_sql(question_text, mcp_params=None):
@@ -1593,13 +2201,7 @@ def _extract_setup_sql(question_text, mcp_params=None):
         configured = str(mcp_params.get("setup_sql") or "").strip()
         if configured:
             return configured
-    text = str(question_text or "")
-    match = re.search(
-        r"参考答案：(?P<reference>.*?)(?=\n评分标准：|$)",
-        text,
-        flags=re.DOTALL,
-    )
-    reference = match.group("reference") if match else ""
+    _, reference, _ = _split_grading_context(question_text)
     statements = []
     for statement in re.split(r";\s*\n*", str(reference or "")):
         cleaned = statement.strip()
@@ -1628,6 +2230,21 @@ async def _save_exam_file(upload_file, user_id, subject_id, file_type):
     await _save_upload_file_stream(upload_file, save_path)
 
     return save_path.relative_to(settings.MCP_BASE_DIR).as_posix()
+
+
+def _remove_exam_file(relative_path: str | None) -> None:
+    """删除考试附件，仅允许删除 MCP 数据目录内的文件。"""
+    value = str(relative_path or "").strip()
+    if not value:
+        return
+    base_root = Path(settings.MCP_BASE_DIR).resolve()
+    candidate = (base_root / value).resolve()
+    try:
+        candidate.relative_to(base_root)
+    except ValueError:
+        return
+    if candidate.is_file():
+        candidate.unlink()
 
 
 async def _save_package_file(upload_file, user_id, subject_id, exam_id):
@@ -2107,7 +2724,7 @@ async def _get_owned_exam(db, user_id, subject_id, exam_id):
     subject = db.execute(
         select(BizSubject).where(
             BizSubject.subject_id == subject_id,
-            BizSubject.creator_id == int(user_id),
+            _subject_access_condition(user_id),
         )
     ).scalar_one_or_none()
     if not subject:
@@ -2145,7 +2762,6 @@ async def _get_owned_local_package(db, user_id, subject_id, exam_id, local_packa
             BizLocalExamPackage.local_package_id == int(local_package_id),
             BizLocalExamPackage.subject_id == subject_id,
             BizLocalExamPackage.exam_id == exam_id,
-            BizLocalExamPackage.creator_id == int(user_id),
             BizLocalExamPackage.status == "active",
         )
     ).scalar_one_or_none()
@@ -2169,7 +2785,7 @@ async def _resolve_owned_local_package_for_grading(
     base_filters = [
         BizLocalExamPackage.subject_id == subject_id,
         BizLocalExamPackage.exam_id == exam_id,
-        BizLocalExamPackage.creator_id == int(user_id),
+        _record_access_condition(BizLocalExamPackage, user_id),
         BizLocalExamPackage.status == "active",
     ]
     lookup_options = [
@@ -2499,6 +3115,13 @@ def _extract_result_source(result):
 
 
 def _extract_result_score(result):
+    if isinstance(result, dict) and (
+        result.get("status") in {"error", "manual"}
+        or result.get("score_error") or result.get("part3_manual")
+        or (isinstance(result.get("grading"), dict)
+            and result["grading"].get("status") in {"error", "manual"})
+    ):
+        return None
     # 小题提取失败的兜底结构会携带 raw_major_result（含大题总分），
     # 此时不得把大题总分当成该小题得分。
     if isinstance(result, dict) and result.get("extract_error"):
@@ -2560,6 +3183,21 @@ def _extract_result_comment(result):
             value = source.get(key)
             if isinstance(value, str) and value.strip():
                 return value.strip()
+    return None
+
+
+def _extract_needs_review(result):
+    """读取评分服务信封顶层的 needs_review 信号（非空即建议人工复核）。
+
+    交接包服务约定：needs_review 是 JSON 信封的顶层字段，非空 = 建议人工复核；
+    评分项明细（items/deductions 等）里的同名标记属于逐项说明，不代表整题
+    需要人工，不参与判定——否则几乎所有题目都会被标成需人工。
+    """
+    normalized = _parse_result_json(result)
+    if isinstance(normalized, dict):
+        value = normalized.get("needs_review")
+        if value:
+            return value
     return None
 
 
@@ -2680,7 +3318,7 @@ def _latest_standard_for_exam(db, subject_id, exam_id, user_id):
         .where(
             BizExamGradingStandard.subject_id == subject_id,
             BizExamGradingStandard.exam_id == exam_id,
-            BizExamGradingStandard.creator_id == int(user_id),
+            _record_access_condition(BizExamGradingStandard, user_id),
         )
         .order_by(BizExamGradingStandard.version_no.desc(), BizExamGradingStandard.standard_id.desc())
     ).scalars().first()
@@ -2728,10 +3366,23 @@ def _save_local_grading_record(db, *, user_id, subject_id, exam_id, local_packag
     record.standard_id = standard_id
     record.standard_version_no = standard_version_no
     record.question_version_no = _to_int_or_none(payload.get("question_version_no"))
-    record.score = _to_decimal_or_none(payload.get("score"))
-    if record.score is None:
-        record.score = _extract_result_score(result)
+    record.score = _extract_result_score(result)
+    if record.score is None and not (
+        isinstance(result, dict) and (
+            result.get("status") in {"error", "manual"}
+            or result.get("score_error") or result.get("part3_manual")
+        )
+    ):
+        record.score = _to_decimal_or_none(payload.get("score"))
     record.max_score = _to_decimal_or_none(payload.get("max_score"))
+    # 需人工复核标记（对接评分服务信封的 needs_review 信号）：
+    # needs_review 非空 或 没有分数（评分失败）→ 需人工(1)；
+    # 教师人工复核录入（manual_review）→ 已人工处理，记 0
+    needs_review_signal = _extract_needs_review(result)
+    if str(payload.get("grading_mode") or "").strip() == "manual_review":
+        record.needs_manual = 0
+    else:
+        record.needs_manual = 1 if (needs_review_signal or record.score is None) else 0
     # 长文本截断保护：单条记录超长会让 MySQL 报 DataError，
     # 并毒化整个事务导致同批所有评分记录一起回滚（界面显示成功但查无分数）
     def _clip_long_text(value, limit=4_000_000):
@@ -2739,6 +3390,25 @@ def _save_local_grading_record(db, *, user_id, subject_id, exam_id, local_packag
         return text[:limit] if len(text) > limit else (text or None)
 
     record.grading_desc = _clip_long_text(str(payload.get("grading_desc") or _extract_result_comment(result) or "").strip())
+    # 复核提示附加（平台侧约定）：信封 needs_review 非空时，把提示文本以
+    # （复核提示：…）追加在评语末尾并换行分隔，前端标红显示，教师可直接看懂
+    # 服务建议人工复核的原因；评语正文本身仍是服务原样返回的内容。
+    if needs_review_signal:
+        # 服务信封 v2.2.4+ 新增顶层 review_summary（needs_review 的统一中文
+        # 汇总，服务侧已去重、逐条截断）；优先取服务给的，旧版服务没有该
+        # 字段时回退平台自行拼接。
+        review_text = ""
+        if isinstance(result, dict):
+            review_text = str(result.get("review_summary") or "").strip()
+        if not review_text:
+            review_text = needs_review_signal
+            if isinstance(needs_review_signal, list):
+                review_text = "；".join(str(item) for item in needs_review_signal if str(item).strip())
+            review_text = str(review_text).strip()
+        if review_text and "（复核提示：" not in str(record.grading_desc or ""):
+            record.grading_desc = _clip_long_text(
+                f"{record.grading_desc or ''}\n（复核提示：{review_text}）".strip()
+            )
     record.question_text = _clip_long_text(str(payload.get("question_text") or "").strip())
     record.answer_text = _clip_long_text(str(payload.get("answer_text") or "").strip())
     record.image_name = str(payload.get("image_name") or "").strip() or None
@@ -2760,6 +3430,43 @@ def _save_local_grading_record(db, *, user_id, subject_id, exam_id, local_packag
             comment=record.grading_desc,
         )
     return record
+async def manage_subject_assignments(request: Request):
+    user, error = _current_teacher(request)
+    if error:
+        return error
+    if not user.get("is_admin"):
+        return error_response("仅管理员可分配科目", code=403, http_status_code=403)
+
+    if request.method == "GET":
+        user_id = _to_int_or_none(request.query_params.get("user_id"))
+        if not user_id:
+            return error_response("用户ID无效", code=400, http_status_code=400)
+        with get_db() as db:
+            rows = db.execute(
+                select(BizSubjectTeacher.subject_id).where(BizSubjectTeacher.teacher_id == user_id)
+            ).scalars().all()
+        return success_response([int(subject_id) for subject_id in rows])
+
+    try:
+        payload = await request.json()
+        user_id = int(payload.get("user_id"))
+        subject_ids = sorted({int(value) for value in payload.get("subject_ids", [])})
+    except (TypeError, ValueError, AttributeError):
+        return error_response("用户或科目列表格式不正确", code=400, http_status_code=400)
+
+    with get_db() as db:
+        teacher = db.get(User, user_id)
+        if not teacher or teacher.is_admin:
+            return error_response("请选择有效的普通教师账号", code=400, http_status_code=400)
+        found_ids = set(db.execute(select(BizSubject.subject_id).where(BizSubject.subject_id.in_(subject_ids))).scalars()) if subject_ids else set()
+        if found_ids != set(subject_ids):
+            return error_response("包含不存在的科目", code=400, http_status_code=400)
+        db.query(BizSubjectTeacher).filter(BizSubjectTeacher.teacher_id == user_id).delete(synchronize_session=False)
+        db.add_all(BizSubjectTeacher(subject_id=subject_id, teacher_id=user_id) for subject_id in subject_ids)
+        db.commit()
+    return success_response(subject_ids, "教师科目权限已更新", code=0)
+
+
 async def list_subjects(request: Request):
     """获取当前教师创建的科目。"""
     user, error = _current_teacher(request)
@@ -2769,7 +3476,7 @@ async def list_subjects(request: Request):
     keyword = (request.query_params.get("keyword") or "").strip()
 
     with get_db() as db:
-        query = select(BizSubject).where(BizSubject.creator_id == int(user["user_id"]))
+        query = select(BizSubject).where(_subject_access_condition(user["user_id"]))
         if keyword:
             pattern = f"%{keyword}%"
             query = query.where(
@@ -2798,7 +3505,7 @@ async def get_subject(request: Request):
         subject = db.execute(
             select(BizSubject).where(
                 BizSubject.subject_id == subject_id,
-                BizSubject.creator_id == int(user["user_id"]),
+                _subject_access_condition(user["user_id"]),
             )
         ).scalar_one_or_none()
 
@@ -2834,7 +3541,7 @@ async def create_subject(request: Request):
         with get_db() as db:
             existing = db.execute(
                 select(BizSubject).where(
-                    BizSubject.creator_id == int(user["user_id"]),
+                    _subject_access_condition(user["user_id"]),
                     BizSubject.subject_no == payload["subject_no"],
                 )
             ).scalar_one_or_none()
@@ -2849,6 +3556,10 @@ async def create_subject(request: Request):
                 remark=payload["remark"],
             )
             db.add(subject)
+            # 科目与创建者授权必须在同一事务中写入，避免出现“科目已创建但
+            # 创建者没有权限看到”的半成功状态。
+            db.flush()
+            db.add(BizSubjectTeacher(subject_id=subject.subject_id, teacher_id=int(user["user_id"])))
             db.commit()
             db.refresh(subject)
             result = _subject_to_dict(subject)
@@ -2882,7 +3593,7 @@ async def update_subject(request: Request):
             subject = db.execute(
                 select(BizSubject).where(
                     BizSubject.subject_id == subject_id,
-                    BizSubject.creator_id == int(user["user_id"]),
+                    _subject_access_condition(user["user_id"]),
                 )
             ).scalar_one_or_none()
             if not subject:
@@ -2890,7 +3601,7 @@ async def update_subject(request: Request):
 
             existing = db.execute(
                 select(BizSubject).where(
-                    BizSubject.creator_id == int(user["user_id"]),
+                    _subject_access_condition(user["user_id"]),
                     BizSubject.subject_no == payload["subject_no"],
                     BizSubject.subject_id != subject_id,
                 )
@@ -2931,7 +3642,7 @@ async def delete_subject(request: Request):
             subject = db.execute(
                 select(BizSubject).where(
                     BizSubject.subject_id == subject_id,
-                    BizSubject.creator_id == int(user["user_id"]),
+                    _subject_access_condition(user["user_id"]),
                 )
             ).scalar_one_or_none()
             if not subject:
@@ -2940,7 +3651,7 @@ async def delete_subject(request: Request):
             local_package_count = db.execute(
                 select(func.count(BizLocalExamPackage.local_package_id)).where(
                     BizLocalExamPackage.subject_id == subject_id,
-                    BizLocalExamPackage.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizLocalExamPackage, user["user_id"]),
                 )
             ).scalar() or 0
             package_count = db.execute(
@@ -2949,25 +3660,25 @@ async def delete_subject(request: Request):
                 .join(BizExam, BizExamPackage.exam_id == BizExam.id)
                 .where(
                     BizExam.subject_id == subject_id,
-                    BizExam.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExam, user["user_id"]),
                 )
             ).scalar() or 0
             grading_standard_count = db.execute(
                 select(func.count(BizExamGradingStandard.standard_id)).where(
                     BizExamGradingStandard.subject_id == subject_id,
-                    BizExamGradingStandard.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExamGradingStandard, user["user_id"]),
                 )
             ).scalar() or 0
             grading_template_count = db.execute(
                 select(func.count(BizExamGradingTemplate.template_id)).where(
                     BizExamGradingTemplate.subject_id == subject_id,
-                    BizExamGradingTemplate.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExamGradingTemplate, user["user_id"]),
                 )
             ).scalar() or 0
             local_grading_record_count = db.execute(
                 select(func.count(BizLocalGradingRecord.record_id)).where(
                     BizLocalGradingRecord.subject_id == subject_id,
-                    BizLocalGradingRecord.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizLocalGradingRecord, user["user_id"]),
                 )
             ).scalar() or 0
             if (
@@ -2986,7 +3697,7 @@ async def delete_subject(request: Request):
             exam_count = db.execute(
                 select(func.count(BizExam.id)).where(
                     BizExam.subject_id == subject_id,
-                    BizExam.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExam, user["user_id"]),
                 )
             ).scalar() or 0
             if exam_count > 0:
@@ -3031,7 +3742,7 @@ async def list_exams(request: Request):
         subject = db.execute(
             select(BizSubject).where(
                 BizSubject.subject_id == subject_id,
-                BizSubject.creator_id == int(user["user_id"]),
+                _subject_access_condition(user["user_id"]),
             )
         ).scalar_one_or_none()
         if not subject:
@@ -3039,7 +3750,7 @@ async def list_exams(request: Request):
 
         query = select(BizExam).where(
             BizExam.subject_id == subject_id,
-            BizExam.creator_id == int(user["user_id"]),
+            _record_access_condition(BizExam, user["user_id"]),
         )
         if keyword:
             query = query.where(BizExam.exam_name.like(f"%{keyword}%"))
@@ -3061,8 +3772,8 @@ async def list_all_exams(request: Request):
             select(BizExam, BizSubject.subject_no, BizSubject.subject_name)
             .join(BizSubject, BizSubject.subject_id == BizExam.subject_id)
             .where(
-                BizExam.creator_id == int(user["user_id"]),
-                BizSubject.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExam, user["user_id"]),
+                _subject_access_condition(user["user_id"]),
             )
         )
         if keyword:
@@ -3093,6 +3804,7 @@ async def create_exam(request: Request):
     exam_time, time_error = _parse_exam_time(form.get("exam_time") or "")
     blank_paper = form.get("blank_paper")
     answer_key = form.get("answer_key")
+    assignment_strategy = normalize_strategy(form.get("assignment_strategy"))
 
     if not exam_name:
         return error_response("考试名称不能为空")
@@ -3104,7 +3816,7 @@ async def create_exam(request: Request):
             subject = db.execute(
                 select(BizSubject).where(
                     BizSubject.subject_id == subject_id,
-                    BizSubject.creator_id == int(user["user_id"]),
+                    _subject_access_condition(user["user_id"]),
                 )
             ).scalar_one_or_none()
             if not subject:
@@ -3129,6 +3841,7 @@ async def create_exam(request: Request):
                 exam_time=exam_time,
                 answer_key_path=answer_key_path,
                 blank_paper_path=blank_paper_path,
+                assignment_strategy=assignment_strategy,
                 creator_id=int(user["user_id"]),
             )
             db.add(exam)
@@ -3165,7 +3878,10 @@ async def get_exam(request: Request):
     if not exam:
         return error_response("考试不存在或无权访问", code=404, http_status_code=404)
 
-    return success_response(_exam_to_dict(exam))
+    result = _exam_to_dict(exam)
+    # 阅卷标准只依赖考试绑定的空白试卷，答卷包是否解析完成不应影响标准配置。
+    result["blank_paper_json"] = _bound_exam_blank_paper_json(exam)
+    return success_response(result)
 
 
 async def update_exam(request: Request):
@@ -3186,6 +3902,8 @@ async def update_exam(request: Request):
     exam_time, time_error = _parse_exam_time(form.get("exam_time") or "")
     blank_paper = form.get("blank_paper")
     answer_key = form.get("answer_key")
+    assignment_strategy_value = form.get("assignment_strategy")
+    remove_blank_paper = str(form.get("remove_blank_paper") or "").strip().lower() in {"1", "true", "yes"}
 
     if not exam_name:
         return error_response("考试名称不能为空")
@@ -3197,6 +3915,14 @@ async def update_exam(request: Request):
             exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
             if not exam:
                 return error_response("考试不存在或无权修改", code=404, http_status_code=404)
+            old_blank_paper_path = exam.blank_paper_path
+            if assignment_strategy_value is not None:
+                assignment_strategy = normalize_strategy(assignment_strategy_value)
+            else:
+                assignment_strategy = normalize_strategy(
+                    getattr(exam, "assignment_strategy", None),
+                    paper_code=None,
+                )
 
             blank_paper_path = await _save_exam_file(
                 blank_paper,
@@ -3215,8 +3941,17 @@ async def update_exam(request: Request):
             exam.exam_time = exam_time
             if blank_paper_path:
                 exam.blank_paper_path = blank_paper_path
+                # 保存名带 uuid，替换必然产生新路径；旧结构缓存随之失效
+                exam.blank_paper_json = None
+                if old_blank_paper_path and old_blank_paper_path != blank_paper_path:
+                    _remove_exam_file(old_blank_paper_path)
+            elif remove_blank_paper:
+                exam.blank_paper_path = None
+                exam.blank_paper_json = None
+                _remove_exam_file(old_blank_paper_path)
             if answer_key_path:
                 exam.answer_key_path = answer_key_path
+            exam.assignment_strategy = assignment_strategy
 
             db.commit()
             db.refresh(exam)
@@ -3277,7 +4012,7 @@ async def delete_exam(request: Request):
                 select(func.count(BizLocalExamPackage.local_package_id)).where(
                     BizLocalExamPackage.subject_id == subject_id,
                     BizLocalExamPackage.exam_id == exam_id,
-                    BizLocalExamPackage.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizLocalExamPackage, user["user_id"]),
                 )
             ).scalar() or 0
             if package_count > 0 or local_package_count > 0:
@@ -3291,21 +4026,21 @@ async def delete_exam(request: Request):
                 select(func.count(BizExamGradingStandard.standard_id)).where(
                     BizExamGradingStandard.subject_id == subject_id,
                     BizExamGradingStandard.exam_id == exam_id,
-                    BizExamGradingStandard.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExamGradingStandard, user["user_id"]),
                 )
             ).scalar() or 0
             local_grading_record_count = db.execute(
                 select(func.count(BizLocalGradingRecord.record_id)).where(
                     BizLocalGradingRecord.subject_id == subject_id,
                     BizLocalGradingRecord.exam_id == exam_id,
-                    BizLocalGradingRecord.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizLocalGradingRecord, user["user_id"]),
                 )
             ).scalar() or 0
             grading_template_count = db.execute(
                 select(func.count(BizExamGradingTemplate.template_id)).where(
                     BizExamGradingTemplate.subject_id == subject_id,
                     BizExamGradingTemplate.exam_id == exam_id,
-                    BizExamGradingTemplate.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExamGradingTemplate, user["user_id"]),
                 )
             ).scalar() or 0
             if grading_standard_count > 0 or local_grading_record_count > 0 or grading_template_count > 0:
@@ -3369,13 +4104,24 @@ async def get_latest_grading_standard(request: Request):
             .where(
                 BizExamGradingStandard.subject_id == subject_id,
                 BizExamGradingStandard.exam_id == exam_id,
-                BizExamGradingStandard.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
             )
             .order_by(BizExamGradingStandard.version_no.desc(), BizExamGradingStandard.standard_id.desc())
             .limit(1)
         ).scalars().first()
         if standard:
-            _resolve_standards_for_response(db, [standard])
+            # 题目版本号与“阅卷标准管理-查看”同一口径：按该考试全部标准版本
+            # 链计算每道题的版本号，编辑页不再显示标准行里遗留的旧版本号。
+            all_standards = db.execute(
+                select(BizExamGradingStandard)
+                .where(
+                    BizExamGradingStandard.subject_id == subject_id,
+                    BizExamGradingStandard.exam_id == exam_id,
+                    _record_access_condition(BizExamGradingStandard, user["user_id"]),
+                )
+                .order_by(BizExamGradingStandard.version_no.asc(), BizExamGradingStandard.standard_id.asc())
+            ).scalars().all()
+            _resolve_all_standard_items_for_versions(db, all_standards, subject_id, exam_id, user["user_id"])
 
     return _success_response_with_data(_grading_standard_to_dict(standard) if standard else None)
 
@@ -3399,6 +4145,7 @@ async def create_grading_standard(request: Request):
         return error_response("invalid grading standard payload", code=400, http_status_code=400)
 
     standard_items = data.get("standard_items")
+    draft = bool(data.get("draft"))
     remark = (data.get("remark") or "").strip() or None
     if not isinstance(standard_items, list) or not standard_items:
         return error_response("at least one grading standard item is required", code=400, http_status_code=400)
@@ -3406,7 +4153,7 @@ async def create_grading_standard(request: Request):
     normalized_items = []
     try:
         for index, item in enumerate(standard_items, start=1):
-            normalized_items.append(_normalize_standard_item_payload(item, index))
+            normalized_items.append(_normalize_standard_item_payload(item, index, allow_incomplete=draft))
     except ValueError as exc:
         return error_response(str(exc), code=400, http_status_code=400)
 
@@ -3419,7 +4166,7 @@ async def create_grading_standard(request: Request):
             select(BizExamGradingStandard).where(
                 BizExamGradingStandard.subject_id == subject_id,
                 BizExamGradingStandard.exam_id == exam_id,
-                BizExamGradingStandard.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
             )
         ).scalars().all()
         _migrate_standard_items_if_needed(db, existing_standards)
@@ -3430,10 +4177,45 @@ async def create_grading_standard(request: Request):
             key=lambda standard: (int(standard.version_no or 0), int(standard.standard_id or 0)),
             default=None,
         )
-        if latest_existing is not None and (remark or None) == (latest_existing.remark or None):
-            _resolve_all_standard_items_for_versions(db, [latest_existing], subject_id, exam_id, user["user_id"])
+        latest_items = []
+        if latest_existing is not None:
+            # 全版本链解析：题目版本号按考试内全部标准版本链计算。若只解析
+            # 最新版本，lookup 会把题目版本号重置为 1，导致内容变化的题目
+            # 递增基数错误（永远从 2 开始）。
+            all_standards = db.execute(
+                select(BizExamGradingStandard)
+                .where(
+                    BizExamGradingStandard.subject_id == subject_id,
+                    BizExamGradingStandard.exam_id == exam_id,
+                    _record_access_condition(BizExamGradingStandard, user["user_id"]),
+                )
+                .order_by(BizExamGradingStandard.version_no.asc(), BizExamGradingStandard.standard_id.asc())
+            ).scalars().all()
+            _resolve_all_standard_items_for_versions(db, all_standards, subject_id, exam_id, user["user_id"])
             latest_items = getattr(latest_existing, "_resolved_standard_items", None) or []
+        _assign_question_versions(normalized_items, latest_items)
+
+        # 结构快照：新增阅卷标准时把空白试卷模板的整套结构完整复制一份
+        # 绑定到本标准，之后冻结不再修改（前端增/删/排序只改题目内容层）。
+        # 优先级：前端显式传入 > 上一版本的快照（版本迭代沿用）> 当前考试
+        # 空白卷结构复制。
+        _ensure_grading_standard_structure_column()
+        snapshot = data.get("paper_structure_json") if isinstance(data.get("paper_structure_json"), dict) else None
+        if snapshot is None and latest_existing is not None:
+            inherited = getattr(latest_existing, "paper_structure_json", None)
+            if isinstance(inherited, dict) and inherited.get("大题"):
+                snapshot = inherited
+        if snapshot is None:
+            copied = _bound_exam_blank_paper_json(exam)
+            if isinstance(copied, dict) and copied.get("大题"):
+                snapshot = copied
+
+        if latest_existing is not None and (remark or None) == (latest_existing.remark or None):
             if _standard_items_equivalent(latest_items, normalized_items):
+                # 旧版本标准没有结构快照时补一份（沿用当前版本也要绑定结构）
+                if snapshot is not None and not getattr(latest_existing, "paper_structure_json", None):
+                    latest_existing.paper_structure_json = snapshot
+                    db.commit()
                 return success_response(_grading_standard_to_dict(latest_existing), message="内容无变化，沿用当前版本")
 
         max_version = max([int(standard.version_no or 0) for standard in existing_standards] or [0])
@@ -3448,6 +4230,7 @@ async def create_grading_standard(request: Request):
             creator_id=int(user["user_id"]),
             version_no=next_version_no,
             standard_items=[],
+            paper_structure_json=snapshot,
             remark=remark,
         )
         db.add(standard)
@@ -3464,7 +4247,7 @@ async def create_grading_standard(request: Request):
                         BizExamGradingStandardItem.item_id == item_id,
                         BizExamGradingStandardItem.subject_id == subject_id,
                         BizExamGradingStandardItem.exam_id == exam_id,
-                        BizExamGradingStandardItem.creator_id == int(user["user_id"]),
+                        _record_access_condition(BizExamGradingStandardItem, user["user_id"]),
                         BizExamGradingStandardItem.question_no == item["question_no"],
                         BizExamGradingStandardItem.question_version_no == item["question_version_no"],
                     )
@@ -3475,7 +4258,7 @@ async def create_grading_standard(request: Request):
                     .where(
                         BizExamGradingStandardItem.subject_id == subject_id,
                         BizExamGradingStandardItem.exam_id == exam_id,
-                        BizExamGradingStandardItem.creator_id == int(user["user_id"]),
+                        _record_access_condition(BizExamGradingStandardItem, user["user_id"]),
                         BizExamGradingStandardItem.question_no == item["question_no"],
                         BizExamGradingStandardItem.question_version_no == item["question_version_no"],
                     )
@@ -3553,7 +4336,7 @@ async def list_grading_standard_versions(request: Request):
             .where(
                 BizExamGradingStandard.subject_id == subject_id,
                 BizExamGradingStandard.exam_id == exam_id,
-                BizExamGradingStandard.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
             )
             .order_by(BizExamGradingStandard.version_no.desc(), BizExamGradingStandard.standard_id.desc())
         ).scalars().all()
@@ -3597,7 +4380,7 @@ async def update_grading_standard(request: Request):
             BizExamGradingStandard.standard_id == standard_id,
             BizExamGradingStandard.subject_id == subject_id,
             BizExamGradingStandard.exam_id == exam_id,
-            BizExamGradingStandard.creator_id == int(user["user_id"]),
+            _record_access_condition(BizExamGradingStandard, user["user_id"]),
         )).scalar_one_or_none()
         if not standard:
             return error_response("阅卷标准不存在或无权修改", code=404, http_status_code=404)
@@ -3606,7 +4389,7 @@ async def update_grading_standard(request: Request):
             BizExamGradingStandardItem.standard_id == standard_id,
             BizExamGradingStandardItem.subject_id == subject_id,
             BizExamGradingStandardItem.exam_id == exam_id,
-            BizExamGradingStandardItem.creator_id == int(user["user_id"]),
+            _record_access_condition(BizExamGradingStandardItem, user["user_id"]),
         )).scalars().all()
         current_by_id = {item.item_id: item for item in current_items}
         current_by_question = {item.question_no: item for item in current_items}
@@ -3659,7 +4442,18 @@ async def update_grading_standard(request: Request):
 
 
 async def delete_grading_standard(request: Request):
-    """Delete one complete standard version when no grading data depends on it."""
+    """Delete one complete standard version when no grading data depends on it.
+
+    ?cascade=true：按考试级联删除全部标准版本。各版本的题目行是独立存储的，
+    “复用”只是 item_id 值层面的共享——单版本删除会因共享 item 被拒，而版本链
+    互相复用时谁也删不掉（死锁）。级联模式跳过该校验并清理该考试下的全部版本，
+    但仍受两道保护：
+    1. 任一待删版本存在阅卷记录 → 拒绝并列出版本（阅卷数据不静默清除）；
+    2. 教师自建模板引用待删版本 → 拒绝并列出模板；系统模板
+       （__system_standard_*，创建任务时的内部兼容数据，按需自动重建）
+       随标准一并清理——单版本删除遇到系统模板引用时同样自动清理，
+       避免“请先删除相关模板”对教师成为死胡同。
+    """
     user, error = _current_teacher(request)
     if error:
         return error
@@ -3673,6 +4467,7 @@ async def delete_grading_standard(request: Request):
         standard_id = int(request.path_params["standard_id"])
     except (KeyError, TypeError, ValueError):
         return error_response("阅卷标准ID不正确", code=400, http_status_code=400)
+    cascade = str(request.query_params.get("cascade") or "").strip().lower() in {"1", "true", "yes"}
 
     with get_db() as db:
         exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
@@ -3682,44 +4477,93 @@ async def delete_grading_standard(request: Request):
             BizExamGradingStandard.standard_id == standard_id,
             BizExamGradingStandard.subject_id == subject_id,
             BizExamGradingStandard.exam_id == exam_id,
-            BizExamGradingStandard.creator_id == int(user["user_id"]),
+            _record_access_condition(BizExamGradingStandard, user["user_id"]),
         )).scalar_one_or_none()
         if not standard:
             return error_response("阅卷标准不存在或无权删除", code=404, http_status_code=404)
-        if db.execute(select(BizLocalGradingRecord.record_id).where(
-            BizLocalGradingRecord.standard_id == standard_id
-        ).limit(1)).first():
-            return error_response("该标准版本已有阅卷记录，不能删除", code=409, http_status_code=409)
+
+        # 级联模式：待删集合 = 该考试下全部标准版本；否则仅目标版本
+        targets = [standard]
+        if cascade:
+            targets = db.execute(select(BizExamGradingStandard).where(
+                BizExamGradingStandard.subject_id == subject_id,
+                BizExamGradingStandard.exam_id == exam_id,
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
+            ).order_by(BizExamGradingStandard.version_no.desc())).scalars().all()
+
+        # 阅卷记录检查：任何待删版本有记录都拒绝，阅卷数据不做静默清除
+        blocked_records = []
+        for target in targets:
+            if db.execute(select(BizLocalGradingRecord.record_id).where(
+                BizLocalGradingRecord.standard_id == target.standard_id
+            ).limit(1)).first():
+                blocked_records.append(target)
+        if blocked_records:
+            detail = "、".join(f"V{int(target.version_no or 0)}(ID {target.standard_id})" for target in blocked_records)
+            return error_response(f"以下标准版本已有阅卷记录，不能删除：{detail}", code=409, http_status_code=409)
+
+        # 模板检查：系统模板（__system_standard_*）随标准自动清理；
+        # 教师自建模板引用待删版本时拒绝并列出模板名
         templates = db.execute(select(BizExamGradingTemplate).where(
             BizExamGradingTemplate.subject_id == subject_id,
             BizExamGradingTemplate.exam_id == exam_id,
-            BizExamGradingTemplate.creator_id == int(user["user_id"]),
+            _record_access_condition(BizExamGradingTemplate, user["user_id"]),
         )).scalars().all()
-        if any(any(int(item.get("standard_id") or 0) == standard_id for item in _ensure_list_payload(template.template_items) if isinstance(item, dict)) for template in templates):
-            return error_response("该标准版本已被阅卷模板引用，请先删除相关模板", code=409, http_status_code=409)
+        target_ids = {int(target.standard_id) for target in targets}
+        system_templates = []
+        blocked_templates = []
+        for template in templates:
+            referenced = any(int(item.get("standard_id") or 0) in target_ids
+                             for item in _ensure_list_payload(template.template_items) if isinstance(item, dict))
+            if not referenced:
+                continue
+            if str(template.template_name or "").startswith("__system_standard_"):
+                system_templates.append(template)
+            else:
+                blocked_templates.append(template)
+        if blocked_templates:
+            detail = "、".join(str(template.template_name) for template in blocked_templates)
+            return error_response(f"以下阅卷模板引用了待删标准，请先删除相关模板：{detail}", code=409, http_status_code=409)
 
-        item_ids = {int(item.get("item_id")) for item in _ensure_list_payload(standard.standard_items)
-                    if isinstance(item, dict) and item.get("item_id")}
-        other_standards = db.execute(select(BizExamGradingStandard).where(
-            BizExamGradingStandard.subject_id == subject_id,
-            BizExamGradingStandard.exam_id == exam_id,
-            BizExamGradingStandard.creator_id == int(user["user_id"]),
-            BizExamGradingStandard.standard_id != standard_id,
-        )).scalars().all()
-        if any(any(int(item.get("item_id") or 0) in item_ids for item in _ensure_list_payload(other.standard_items) if isinstance(item, dict)) for other in other_standards):
-            return error_response("该标准题目已被其他版本复用，不能删除此版本", code=409, http_status_code=409)
+        # item 复用校验：仅单版本删除保留。级联模式连全部版本一起删，不存在复用问题
+        if not cascade:
+            item_ids = {int(item.get("item_id")) for item in _ensure_list_payload(standard.standard_items)
+                        if isinstance(item, dict) and item.get("item_id")}
+            other_standards = db.execute(select(BizExamGradingStandard).where(
+                BizExamGradingStandard.subject_id == subject_id,
+                BizExamGradingStandard.exam_id == exam_id,
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
+                BizExamGradingStandard.standard_id != standard_id,
+            )).scalars().all()
+            if any(any(int(item.get("item_id") or 0) in item_ids for item in _ensure_list_payload(other.standard_items) if isinstance(item, dict)) for other in other_standards):
+                return error_response("该标准题目已被其他版本复用，不能删除此版本", code=409, http_status_code=409)
 
-        owned_items = db.execute(select(BizExamGradingStandardItem).where(
-            BizExamGradingStandardItem.standard_id == standard_id,
-            BizExamGradingStandardItem.subject_id == subject_id,
-            BizExamGradingStandardItem.exam_id == exam_id,
-            BizExamGradingStandardItem.creator_id == int(user["user_id"]),
-        )).scalars().all()
-        for item in owned_items:
-            db.delete(item)
-        db.delete(standard)
+        # 题目行必须先于标准行删除：两个模型之间没有 relationship 声明，
+        # SQLAlchemy 不会按外键拓扑排序，直接 db.delete 会先发标准行的
+        # DELETE 触发外键 1451（题目表引用 standard_id）。这里用批量
+        # DELETE 语句立即执行题目行删除，再删标准行；系统模板一并清理。
+        # 响应值在 commit 前捕获（commit 会过期 ORM 实例）。
+        deleted_template_ids = [int(template.template_id) for template in system_templates]
+        for template in system_templates:
+            db.delete(template)
+        deleted_standard_ids = []
+        for target in targets:
+            db.execute(delete(BizExamGradingStandardItem).where(
+                BizExamGradingStandardItem.standard_id == target.standard_id,
+                BizExamGradingStandardItem.subject_id == subject_id,
+                BizExamGradingStandardItem.exam_id == exam_id,
+                _record_access_condition(BizExamGradingStandardItem, user["user_id"]),
+            ))
+            db.delete(target)
+            deleted_standard_ids.append(int(target.standard_id))
         db.commit()
-    return success_response({"standard_id": standard_id}, message="阅卷标准已删除", code=0)
+    message = f"阅卷标准已级联删除（共 {len(deleted_standard_ids)} 个版本）" if cascade else "阅卷标准已删除"
+    return success_response({
+        "standard_id": standard_id,
+        "cascade": cascade,
+        "deleted_standard_ids": deleted_standard_ids,
+        "deleted_template_ids": deleted_template_ids,
+    }, message=message, code=0)
 
 
 async def list_grading_templates(request: Request):
@@ -3745,7 +4589,7 @@ async def list_grading_templates(request: Request):
             .where(
                 BizExamGradingTemplate.subject_id == subject_id,
                 BizExamGradingTemplate.exam_id == exam_id,
-                BizExamGradingTemplate.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingTemplate, user["user_id"]),
             )
             .order_by(BizExamGradingTemplate.created_at.desc(), BizExamGradingTemplate.template_id.desc())
         ).scalars().all()
@@ -3754,7 +4598,7 @@ async def list_grading_templates(request: Request):
             .where(
                 BizExamGradingStandard.subject_id == subject_id,
                 BizExamGradingStandard.exam_id == exam_id,
-                BizExamGradingStandard.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
             )
         ).scalars().all()
         _resolve_all_standard_items_for_versions(db, standards, subject_id, exam_id, user["user_id"])
@@ -3810,6 +4654,10 @@ def _standard_item_version_signature(item):
         "reference_answer": str(item.get("reference_answer") or "").strip(),
         "grading_criteria": str(item.get("grading_criteria") or "").strip(),
         "mcp_params": item.get("mcp_params") if isinstance(item.get("mcp_params"), dict) else {},
+        # 总分与备注也是题目的版本化内容：保存时的内容签名包含它们，
+        # 版本 lookup 必须使用同一字段集，否则“改总分”不会递增版本号。
+        "max_score": str(item.get("max_score") if item.get("max_score") is not None else ""),
+        "remark": str(item.get("remark") or "").strip(),
     }
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
@@ -3982,7 +4830,7 @@ async def create_grading_template(request: Request):
             select(BizExamGradingStandard).where(
                 BizExamGradingStandard.subject_id == subject_id,
                 BizExamGradingStandard.exam_id == exam_id,
-                BizExamGradingStandard.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
                 BizExamGradingStandard.standard_id.in_(standard_ids),
             )
         ).scalars().all()
@@ -4094,7 +4942,7 @@ async def update_grading_template(request: Request):
                 BizExamGradingTemplate.template_id == template_id,
                 BizExamGradingTemplate.subject_id == subject_id,
                 BizExamGradingTemplate.exam_id == exam_id,
-                BizExamGradingTemplate.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingTemplate, user["user_id"]),
             )
         ).scalar_one_or_none()
         if not template:
@@ -4104,7 +4952,7 @@ async def update_grading_template(request: Request):
             select(BizExamGradingStandard).where(
                 BizExamGradingStandard.subject_id == subject_id,
                 BizExamGradingStandard.exam_id == exam_id,
-                BizExamGradingStandard.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
                 BizExamGradingStandard.standard_id.in_(standard_ids),
             )
         ).scalars().all()
@@ -4183,7 +5031,7 @@ async def delete_grading_template(request: Request):
                     BizExamGradingTemplate.template_id == template_id,
                     BizExamGradingTemplate.subject_id == subject_id,
                     BizExamGradingTemplate.exam_id == exam_id,
-                    BizExamGradingTemplate.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExamGradingTemplate, user["user_id"]),
                 )
             ).scalar_one_or_none()
             if not template:
@@ -4239,7 +5087,7 @@ async def copy_grading_template(request: Request):
                     BizExamGradingTemplate.template_id == template_id,
                     BizExamGradingTemplate.subject_id == subject_id,
                     BizExamGradingTemplate.exam_id == exam_id,
-                    BizExamGradingTemplate.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExamGradingTemplate, user["user_id"]),
                 )
             ).scalar_one_or_none()
             if not source_template:
@@ -4254,7 +5102,7 @@ async def copy_grading_template(request: Request):
                 select(BizExamGradingStandard).where(
                     BizExamGradingStandard.subject_id == subject_id,
                     BizExamGradingStandard.exam_id == target_exam_id,
-                    BizExamGradingStandard.creator_id == int(user["user_id"]),
+                    _record_access_condition(BizExamGradingStandard, user["user_id"]),
                 )
             ).scalars().all()
             _resolve_all_standard_items_for_versions(
@@ -4341,34 +5189,282 @@ async def grading_tasks(request: Request):
     if request.method == "GET":
         with get_db() as db:
             rows = db.execute(
-                select(BizExamGradingTask, BizLocalExamPackage, BizExam, BizSubject, BizExamGradingTemplate)
+                # 列表只需要轻量摘要字段。不能直接 select
+                # BizLocalExamPackage：其中包含 parsed_students、file_manifest
+                # 等大 JSON，配合排序会触发 MySQL 1038 Out of sort memory。
+                select(
+                    BizExamGradingTask,
+                    BizLocalExamPackage.local_package_id,
+                    BizLocalExamPackage.package_name,
+                    BizLocalExamPackage.student_count,
+                    BizLocalExamPackage.package_fingerprint,
+                    BizExam.id,
+                    BizExam.exam_name,
+                    BizSubject.subject_id,
+                    BizSubject.subject_no,
+                    BizSubject.subject_name,
+                    BizExamGradingTemplate.template_id,
+                    BizExamGradingTemplate.template_name,
+                    BizExamGradingTemplate.template_items,
+                    BizExamGradingStandard.version_no,
+                )
                 .join(BizLocalExamPackage, BizLocalExamPackage.local_package_id == BizExamGradingTask.local_package_id)
                 .join(BizExam, BizExam.id == BizExamGradingTask.exam_id)
                 .join(BizSubject, BizSubject.subject_id == BizExamGradingTask.subject_id)
                 .join(BizExamGradingTemplate, BizExamGradingTemplate.template_id == BizExamGradingTask.template_id)
-                .where(BizExamGradingTask.creator_id == int(user["user_id"]))
+                .outerjoin(BizExamGradingStandard, BizExamGradingStandard.standard_id == BizExamGradingTask.standard_id)
+                .where(_record_access_condition(BizExamGradingTask, user["user_id"], BizExamGradingTask.subject_id))
                 .order_by(BizExamGradingTask.created_at.desc(), BizExamGradingTask.task_id.desc())
             ).all()
             result = []
-            for task, package, exam, subject, template in rows:
+            for (
+                task,
+                package_id,
+                package_name,
+                student_count,
+                package_fingerprint,
+                exam_id,
+                exam_name,
+                subject_id,
+                subject_no,
+                subject_name,
+                template_id,
+                template_name,
+                template_items_value,
+                standard_version_no,
+            ) in rows:
+                template_items = _ensure_list_payload(template_items_value)
+                effective_student_count = _effective_local_package_student_count(
+                    db, package_id, student_count
+                )
+                question_nos = sorted({
+                    str(item.get("question_no") or "").strip()
+                    for item in template_items
+                    if isinstance(item, dict) and str(item.get("question_no") or "").strip()
+                })
+                completed_student_nos = []
+                graded_question_count = 0
+                result_counts = dict(db.execute(
+                    select(
+                        BizLocalGradingRecord.is_trial,
+                        func.count(BizLocalGradingRecord.record_id),
+                    ).where(
+                        BizLocalGradingRecord.local_package_id == package_id,
+                        BizLocalGradingRecord.subject_id == subject_id,
+                        BizLocalGradingRecord.exam_id == exam_id,
+                            BizLocalGradingRecord.standard_id == task.standard_id,
+                    ).group_by(BizLocalGradingRecord.is_trial)
+                ).all())
+                if question_nos:
+                    # 进度按任务绑定的评分标准统计。新的整卷评分流程保存的
+                    # 记录不再带 template_id（按任务标准归属），因此不再按
+                    # 模板过滤；"必须完成"的题号只统计已经产生过评分记录的
+                    # 题目——背景资料等永远无记录的子题不阻塞考生完成判定。
+                    # 有评分记录但分数为空的题（评分失败待人工录入）计入进度。
+                    # 题号口径兼容：同一道题在评分记录里可能存成标准项的
+                    # 题号本身、大题号 N（整题记录）或历史小题号 N.1
+                    # （标准项 1 ← 记录 1.1），按覆盖规则归一后再判断——
+                    # 只要每位考生对所有"有评分记录"的题都有记录即算完成。
+                    formal_record_rows = db.execute(
+                        select(
+                            BizLocalGradingRecord.student_no,
+                            BizLocalGradingRecord.question_no,
+                        ).where(
+                            BizLocalGradingRecord.local_package_id == package_id,
+                            _record_access_condition(BizLocalGradingRecord, user["user_id"]),
+                            BizLocalGradingRecord.standard_id == task.standard_id,
+                            BizLocalGradingRecord.is_trial.is_(False),
+                        ).distinct()
+                    ).all()
+
+                    def _record_covers_standard_question(record_no: str, standard_no: str) -> bool:
+                        record_no = (record_no or "").strip()
+                        standard_no = (standard_no or "").strip()
+                        if not record_no or not standard_no:
+                            return False
+                        if record_no == standard_no:
+                            return True
+                        # 大题级整题记录覆盖其下小题（标准项 4.1/4.2 ← 记录 4）
+                        if standard_no.startswith(f"{record_no}."):
+                            return True
+                        # 历史口径：无小题大题的记录按 N.1 保存（标准项 1 ← 记录 1.1）
+                        return record_no.startswith(f"{standard_no}.")
+
+                    students_with_records = {row[0] for row in formal_record_rows}
+                    covered_students_by_question = {
+                        standard_no: {
+                            student_no for student_no, record_no in formal_record_rows
+                            if _record_covers_standard_question(record_no, standard_no)
+                        }
+                        for standard_no in question_nos
+                    }
+                    required_question_nos = [
+                        standard_no for standard_no in question_nos
+                        if covered_students_by_question[standard_no]
+                    ]
+                    graded_question_count = sum(
+                        len(covered_students_by_question[standard_no])
+                        for standard_no in required_question_nos
+                    )
+                    completed_student_nos = [
+                        student_no for student_no in sorted(students_with_records)
+                        if required_question_nos and all(
+                            student_no in covered_students_by_question[standard_no]
+                            for standard_no in required_question_nos
+                        )
+                    ]
                 result.append({
                     "task_id": task.task_id,
-                    "subject_id": task.subject_id,
-                    "subject_no": subject.subject_no,
-                    "subject_name": subject.subject_name,
-                    "exam_id": task.exam_id,
-                    "exam_name": exam.exam_name,
-                    "local_package_id": task.local_package_id,
-                    "package_name": package.package_name,
-                    "student_count": package.student_count or 0,
-                    "package_fingerprint": package.package_fingerprint,
+                    "subject_id": subject_id,
+                    "subject_no": subject_no,
+                    "subject_name": subject_name,
+                    "exam_id": exam_id,
+                    "exam_name": exam_name,
+                    "local_package_id": package_id,
+                    "package_name": _display_parsed_package_name(package_name, getattr(task, "created_at", None)),
+                    "student_count": effective_student_count,
+                    "package_fingerprint": package_fingerprint,
                     "standard_id": task.standard_id,
-                    "template_id": task.template_id,
-                    "template_name": template.template_name,
-                    "template_items": _ensure_list_payload(template.template_items),
+                    "standard_version_no": standard_version_no,
+                    "template_id": task.template_id or template_id,
+                    "template_name": template_name,
+                    "template_items": template_items,
+                    "completed_count": min(effective_student_count, len(completed_student_nos)),
+                    "completed_student_nos": completed_student_nos,
+                    "graded_question_count": graded_question_count,
+                    "trial_result_count": int(result_counts.get(True, 0)),
+                    "formal_result_count": int(result_counts.get(False, 0)),
+                    "total_question_count": effective_student_count * len(question_nos),
                     "created_at": task.created_at.strftime("%Y-%m-%d %H:%M:%S") if task.created_at else None,
                 })
         return success_response(result)
+
+    if request.method == "DELETE":
+        try:
+            task_id = int(request.path_params.get("task_id"))
+        except (TypeError, ValueError):
+            return error_response("阅卷任务ID不正确", code=400, http_status_code=400)
+        try:
+            with get_db() as db:
+                task = db.execute(
+                    select(BizExamGradingTask).where(
+                        BizExamGradingTask.task_id == task_id,
+                        _record_access_condition(BizExamGradingTask, user["user_id"], BizExamGradingTask.subject_id),
+                    )
+                ).scalar_one_or_none()
+                if not task:
+                    return error_response("阅卷任务不存在或无权删除", code=404, http_status_code=404)
+                # 试阅和正式评阅结果都按本地试卷包归属，删除任务时一并清理。
+                db.execute(
+                    BizLocalGradingRecord.__table__.delete().where(
+                        BizLocalGradingRecord.local_package_id == task.local_package_id,
+                        BizLocalGradingRecord.subject_id == task.subject_id,
+                        BizLocalGradingRecord.exam_id == task.exam_id,
+                        BizLocalGradingRecord.standard_id == task.standard_id,
+                    )
+                )
+                db.delete(task)
+                db.commit()
+        except SQLAlchemyError as exc:
+            mcp_logger.error(f"删除阅卷任务失败: {str(exc)}")
+            return error_response(f"删除阅卷任务失败: {str(exc)}", code=500, http_status_code=500)
+        return success_response(None, message="阅卷任务及其试阅、正式评阅结果已删除", code=0)
+
+    if request.method == "PUT":
+        # 切换任务绑定的阅卷标准：后续评分按新标准执行。已产生的评阅记录
+        # 保留在原标准下（不静默清除），任务进度改为按新标准统计。
+        try:
+            task_id = int(request.path_params.get("task_id"))
+        except (TypeError, ValueError):
+            return error_response("阅卷任务ID不正确", code=400, http_status_code=400)
+        try:
+            data = await request.json()
+            new_standard_id = int(data.get("standard_id"))
+        except (TypeError, ValueError, AttributeError):
+            return error_response("请选择要切换的阅卷标准", code=400, http_status_code=400)
+
+        with get_db() as db:
+            task = db.execute(select(BizExamGradingTask).where(
+                BizExamGradingTask.task_id == task_id,
+                _record_access_condition(BizExamGradingTask, user["user_id"], BizExamGradingTask.subject_id),
+            )).scalar_one_or_none()
+            if not task:
+                return error_response("阅卷任务不存在或无权访问", code=404, http_status_code=404)
+            if int(task.standard_id or 0) == new_standard_id:
+                return success_response({"task_id": task.task_id, "standard_id": task.standard_id}, message="阅卷任务已使用该标准", code=0)
+            standard = db.execute(select(BizExamGradingStandard).where(
+                BizExamGradingStandard.standard_id == new_standard_id,
+                BizExamGradingStandard.subject_id == task.subject_id,
+                BizExamGradingStandard.exam_id == task.exam_id,
+                _record_access_condition(BizExamGradingStandard, user["user_id"]),
+            )).scalar_one_or_none()
+            if not standard:
+                return error_response("阅卷标准不存在或无权访问", code=404, http_status_code=404)
+            # 同一试卷包 + 同一标准只允许一个任务（见任务表唯一索引）：
+            # 若已存在使用目标标准的任务，切换会造成重复，直接拒绝。
+            duplicate_task = db.execute(select(BizExamGradingTask.task_id).where(
+                _record_access_condition(BizExamGradingTask, user["user_id"], BizExamGradingTask.subject_id),
+                BizExamGradingTask.local_package_id == task.local_package_id,
+                BizExamGradingTask.standard_id == new_standard_id,
+                BizExamGradingTask.task_id != task.task_id,
+            )).scalar_one_or_none()
+            if duplicate_task:
+                return error_response("该试卷包已存在使用此阅卷标准的任务，不能重复切换", code=409, http_status_code=409)
+            # 换绑任务内部兼容的系统模板（__system_standard_*，与创建任务同一套
+            # 生成/复用逻辑），模板明细携带每题绑定的标准条目。
+            system_template_name = f"__system_standard_{standard.standard_id}"
+            template = db.execute(select(BizExamGradingTemplate).where(
+                BizExamGradingTemplate.subject_id == task.subject_id,
+                BizExamGradingTemplate.exam_id == task.exam_id,
+                BizExamGradingTemplate.template_name == system_template_name,
+                _record_access_condition(BizExamGradingTemplate, user["user_id"]),
+            )).scalar_one_or_none()
+            standard_items = _standard_items_for_standard(standard)
+            template_items = []
+            for item in standard_items:
+                if not isinstance(item, dict):
+                    continue
+                question_no = str(item.get("question_no") or "").strip()
+                if not question_no:
+                    continue
+                template_items.append({
+                    "question_no": question_no,
+                    "standard_id": standard.standard_id,
+                    "standard_version_no": standard.version_no,
+                    "question_version_no": item.get("question_version_no") or 1,
+                    "standard_item": item,
+                })
+            if not template_items:
+                return error_response("当前阅卷标准没有可评阅的题目", code=400, http_status_code=400)
+            if template is None:
+                template = BizExamGradingTemplate(
+                    subject_id=task.subject_id,
+                    exam_id=task.exam_id,
+                    creator_id=int(user["user_id"]),
+                    template_name=system_template_name,
+                    description="系统根据当前阅卷标准自动生成",
+                    template_items=template_items,
+                )
+                db.add(template)
+                db.flush()
+            else:
+                template.template_items = template_items
+            previous_standard_id = int(task.standard_id or 0)
+            task.standard_id = standard.standard_id
+            task.template_id = template.template_id
+            # 响应值必须在 commit 前捕获：commit 会过期 ORM 实例，
+            # 会话关闭后再读属性会抛 DetachedInstanceError。
+            new_standard_id = int(standard.standard_id)
+            new_standard_version_no = int(standard.version_no or 0)
+            new_template_id = int(template.template_id)
+            db.commit()
+        return success_response({
+            "task_id": task_id,
+            "previous_standard_id": previous_standard_id,
+            "standard_id": new_standard_id,
+            "standard_version_no": new_standard_version_no,
+            "template_id": new_template_id,
+        }, message="阅卷任务已切换阅卷标准", code=0)
 
     if request.method != "POST":
         return error_response("请求方法不支持", code=405, http_status_code=405)
@@ -4379,9 +5475,9 @@ async def grading_tasks(request: Request):
         exam_id = int(data.get("exam_id"))
         local_package_id = int(data.get("local_package_id"))
         standard_id = int(data.get("standard_id"))
-        template_id = int(data.get("template_id"))
     except (TypeError, ValueError, AttributeError):
-        return error_response("科目、考试、试卷、阅卷标准和阅卷模板均为必选项", code=400, http_status_code=400)
+        return error_response("科目、考试、试卷和阅卷标准均为必选项", code=400, http_status_code=400)
+    template_id = _to_int_or_none(data.get("template_id"))
 
     with get_db() as db:
         exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
@@ -4390,28 +5486,71 @@ async def grading_tasks(request: Request):
         package = await _get_owned_local_package(db, user["user_id"], subject_id, exam_id, local_package_id)
         if not package:
             return error_response("试卷包不存在或无权访问", code=404, http_status_code=404)
-        existing_task = db.execute(select(BizExamGradingTask.task_id).where(
-            BizExamGradingTask.creator_id == int(user["user_id"]),
-            BizExamGradingTask.local_package_id == local_package_id,
-        )).scalar_one_or_none()
-        if existing_task:
-            return error_response("该试卷包已创建阅卷任务，请在阅卷管理列表中查看", code=409, http_status_code=409)
         standard = db.execute(select(BizExamGradingStandard).where(
             BizExamGradingStandard.standard_id == standard_id,
             BizExamGradingStandard.subject_id == subject_id,
             BizExamGradingStandard.exam_id == exam_id,
-            BizExamGradingStandard.creator_id == int(user["user_id"]),
+            _record_access_condition(BizExamGradingStandard, user["user_id"]),
         )).scalar_one_or_none()
         if not standard:
             return error_response("阅卷标准不存在或无权访问", code=404, http_status_code=404)
-        template = db.execute(select(BizExamGradingTemplate).where(
-            BizExamGradingTemplate.template_id == template_id,
-            BizExamGradingTemplate.subject_id == subject_id,
-            BizExamGradingTemplate.exam_id == exam_id,
-            BizExamGradingTemplate.creator_id == int(user["user_id"]),
+        existing_task = db.execute(select(BizExamGradingTask.task_id).where(
+            _record_access_condition(BizExamGradingTask, user["user_id"], BizExamGradingTask.subject_id),
+            BizExamGradingTask.local_package_id == local_package_id,
+            BizExamGradingTask.standard_id == standard_id,
         )).scalar_one_or_none()
-        if not template:
-            return error_response("阅卷模板不存在或无权访问", code=404, http_status_code=404)
+        if existing_task:
+            return error_response("该试卷包已使用此阅卷标准创建任务，请在阅卷管理列表中查看", code=409, http_status_code=409)
+        if template_id:
+            template = db.execute(select(BizExamGradingTemplate).where(
+                BizExamGradingTemplate.template_id == template_id,
+                BizExamGradingTemplate.subject_id == subject_id,
+                BizExamGradingTemplate.exam_id == exam_id,
+                _record_access_condition(BizExamGradingTemplate, user["user_id"]),
+            )).scalar_one_or_none()
+            if not template:
+                return error_response("阅卷模板不存在或无权访问", code=404, http_status_code=404)
+        else:
+            # 模板已从教师操作中移除，但旧任务表仍以 template_id 作为内部
+            # 兼容字段。根据当前阅卷标准自动生成/复用系统模板，不向教师暴露。
+            system_template_name = f"__system_standard_{standard.standard_id}"
+            template = db.execute(select(BizExamGradingTemplate).where(
+                BizExamGradingTemplate.subject_id == subject_id,
+                BizExamGradingTemplate.exam_id == exam_id,
+                BizExamGradingTemplate.template_name == system_template_name,
+                _record_access_condition(BizExamGradingTemplate, user["user_id"]),
+            )).scalar_one_or_none()
+            standard_items = _standard_items_for_standard(standard)
+            template_items = []
+            for item in standard_items:
+                if not isinstance(item, dict):
+                    continue
+                question_no = str(item.get("question_no") or "").strip()
+                if not question_no:
+                    continue
+                template_items.append({
+                    "question_no": question_no,
+                    "standard_id": standard.standard_id,
+                    "standard_version_no": standard.version_no,
+                    "question_version_no": item.get("question_version_no") or 1,
+                    "standard_item": item,
+                })
+            if not template_items:
+                return error_response("当前阅卷标准没有可评阅的题目", code=400, http_status_code=400)
+            if template is None:
+                template = BizExamGradingTemplate(
+                    subject_id=subject_id,
+                    exam_id=exam_id,
+                    creator_id=int(user["user_id"]),
+                    template_name=system_template_name,
+                    description="系统根据当前阅卷标准自动生成",
+                    template_items=template_items,
+                )
+                db.add(template)
+                db.flush()
+            else:
+                template.template_items = template_items
+            template_id = template.template_id
 
         task = BizExamGradingTask(
             subject_id=subject_id,
@@ -4430,6 +5569,7 @@ async def grading_tasks(request: Request):
             "exam_id": exam_id,
             "local_package_id": local_package_id,
             "standard_id": standard_id,
+            "standard_version_no": standard.version_no,
             "template_id": template_id,
             "package_name": package.package_name,
             "template_name": template.template_name,
@@ -4476,6 +5616,7 @@ async def register_local_package(request: Request):
 
     package_name = str(data.get("package_name") or "").strip()
     package_fingerprint = str(data.get("package_fingerprint") or "").strip()
+    source_token = str(data.get("source_token") or "").strip()
     if not package_name:
         return error_response("试卷包名称不能为空")
     if not package_fingerprint:
@@ -4507,7 +5648,7 @@ async def register_local_package(request: Request):
                 func.count(BizLocalGradingRecord.record_id),
             )
             .where(
-                BizLocalGradingRecord.creator_id == int(user["user_id"]),
+                _record_access_condition(BizLocalGradingRecord, user["user_id"]),
                 BizLocalGradingRecord.local_package_id.in_(ids),
             )
             .group_by(BizLocalGradingRecord.local_package_id)
@@ -4575,7 +5716,7 @@ async def register_local_package(request: Request):
         base_package_filters = [
             BizLocalExamPackage.subject_id == subject_id,
             BizLocalExamPackage.exam_id == exam_id,
-            BizLocalExamPackage.creator_id == int(user["user_id"]),
+            _record_access_condition(BizLocalExamPackage, user["user_id"]),
             BizLocalExamPackage.status == "active",
         ]
         quick_fingerprint = str(data.get("quick_fingerprint") or "").strip()
@@ -4599,11 +5740,13 @@ async def register_local_package(request: Request):
                 subject_id=subject_id,
                 exam_id=exam_id,
                 creator_id=int(user["user_id"]),
-                package_name=package_name,
+                package_name=_parsed_package_name(package_name) if source_token else package_name,
                 package_fingerprint=package_fingerprint,
             )
             db.add(package)
 
+        if not matched and source_token:
+            package_name = _parsed_package_name(package_name)
         package.package_name = package_name
         package.quick_fingerprint = quick_fingerprint or None
         package.file_fingerprint = file_fingerprint or None
@@ -4624,7 +5767,6 @@ async def register_local_package(request: Request):
             package.parsed_students = data["parsed_students"]
         if isinstance(data.get("parsed_image_manifest"), list):
             package.parsed_image_manifest = data["parsed_image_manifest"]
-        source_token = str(data.get("source_token") or "").strip()
         if source_token and structure_summary.get("answer_key_name"):
             package.reference_answers = None
             package.answer_key_json = None
@@ -4657,6 +5799,15 @@ async def register_local_package(request: Request):
                     ).scalar_one_or_none()
                     if stored:
                         stored.parsed_storage_path = final_dir.relative_to(settings.MCP_BASE_DIR).as_posix()
+                        assignment_result = load_candidate_assignments_artifact(final_dir, stage_dir)
+                        persist_candidate_assignments(
+                            db,
+                            local_package_id=stored.local_package_id,
+                            subject_id=stored.subject_id,
+                            exam_id=stored.exam_id,
+                            creator_id=stored.creator_id,
+                            assignment_result=assignment_result,
+                        )
                         db.commit()
                         db.refresh(stored)
                         package = stored
@@ -4786,31 +5937,30 @@ async def process_local_package(request: Request):
             target.parent.mkdir(parents=True, exist_ok=True)
             return target
 
-        blank_upload = form.get("blank_paper")
         answer_upload = form.get("answer_key")
-        blank_path = save_supporting("blank_paper")
         answer_path = save_supporting("answer_key")
-        if blank_path:
-            await _save_upload_file_stream(blank_upload, blank_path)
         if answer_path:
             await _save_upload_file_stream(answer_upload, answer_path)
 
-        inferred_answer_path = next(
-            (path for path in saved_inputs if _is_answer_supporting_document(path)),
-            None,
-        )
-        inferred_blank_path = next(
-            (path for path in saved_inputs if _is_blank_supporting_document(path)),
-            None,
-        )
-        if not answer_path and inferred_answer_path:
-            answer_path = stage_dir / "supporting" / inferred_answer_path.name
-            answer_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(inferred_answer_path, answer_path)
-        if not blank_path and inferred_blank_path:
-            blank_path = stage_dir / "supporting" / inferred_blank_path.name
-            blank_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(inferred_blank_path, blank_path)
+        # 试卷结构只来自考试管理中绑定的空白试卷。答卷解析请求不再接受
+        # 空白试卷覆盖参数，也不从考生文件中反推模板。
+        blank_path = None
+        if exam.blank_paper_path:
+            configured_blank = (Path(settings.MCP_BASE_DIR) / str(exam.blank_paper_path)).resolve()
+            base_dir = Path(settings.MCP_BASE_DIR).resolve()
+            try:
+                configured_blank.relative_to(base_dir)
+            except ValueError:
+                configured_blank = None
+            if configured_blank and configured_blank.is_file():
+                blank_path = stage_dir / "supporting" / configured_blank.name
+                blank_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(configured_blank, blank_path)
+        if not blank_path or not blank_path.is_file():
+            raise ValueError("当前考试尚未上传空白试卷，请先到考试管理中新增或编辑考试并上传空白试卷")
+
+        # 空白试卷必须由教师在考试管理中明确上传；不再从考生作答文件反推，
+        # 避免考生改动过的文件被误当成试卷结构模板。
 
         student_documents = [
             path for path in saved_inputs
@@ -4824,8 +5974,7 @@ async def process_local_package(request: Request):
             path for path in saved_inputs if path.suffix.lower() == ".json"
         ]
         existing_json = json_candidates[0] if json_candidates else None
-        # 空白卷解析（第四步改造）：无作答考生以其题目骨架作为各自的试卷。
-        # 解析失败只降级为原行为（考生模板兜底），不阻断整包处理。
+        # 空白卷解析：试卷结构只允许来自考试绑定的空白试卷。
         blank_paper_document = None
         blank_paper_images: list = []
         if blank_path and blank_path.is_file():
@@ -4836,9 +5985,12 @@ async def process_local_package(request: Request):
                 # 前端图片解析器才能按 media/blank_paper/... 引用显示
                 blank_paper_images = blank_parsed.get("images") or []
             except Exception as blank_exc:
-                mcp_logger.warning(f"空白试卷解析失败，改用考生模板兜底: {blank_exc}")
+                mcp_logger.warning(f"空白试卷解析失败: {blank_exc}")
         # 试卷前缀从 input 目录推断（33A 包误用默认 32A 会导致考生 ID 带错误前缀）
         inferred_paper = infer_paper_prefix(input_dir)
+        # 上传表单可能包含完整目录树；这里只把试卷目录下的直接考生目录
+        # 传给文档解析器，避免工程内部目录被追加为空白考生。
+        folder_paths = _collect_candidate_folder_paths(input_dir, inferred_paper)
         # 表单明确指定的答案卷/空白卷相对路径（显式指定优先于文件名关键词猜测）
         known_answer_key_rel = None
         known_blank_paper_rel = None
@@ -4898,6 +6050,19 @@ async def process_local_package(request: Request):
         if serialized.get("status") != "success":
             mcp_logger.warning(f"结构序列化失败（不影响解析结果）: {serialized.get('error')}")
 
+        assignment_strategy = resolve_exam_strategy(
+            getattr(exam, "assignment_strategy", None),
+            paper_code=inferred_paper,
+        )
+        candidate_assignment = parse_candidate_assignments(
+            input_dir,
+            stage_dir / "parsed" / "candidate-assignment",
+            paper_code=inferred_paper,
+            strategy=assignment_strategy,
+            parsed_students=parsed_students,
+            content_extract_suffix=Path(str(exam.blank_paper_path or "")).suffix.lower() or None,
+        )
+
         return success_response({
             "source_token": token,
             "students": parsed_students,
@@ -4910,6 +6075,9 @@ async def process_local_package(request: Request):
             },
             "structure_serialized": serialized.get("status") == "success",
             "parse_report": (serialized.get("report") or {}).get("summary"),
+            "candidate_assignment": (
+                candidate_assignment.get("summary") if isinstance(candidate_assignment, dict) else None
+            ),
         }, message="试卷包文档已批量转换并解析", code=0)
     except Exception as exc:
         shutil.rmtree(stage_dir, ignore_errors=True)
@@ -4940,11 +6108,328 @@ async def get_local_package(request: Request):
 
     _ensure_local_package_schema()
     with get_db() as db:
+        exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
+        if not exam:
+            return error_response("考试不存在或无权访问", code=404, http_status_code=404)
         package = await _get_owned_local_package(db, user["user_id"], subject_id, exam_id, local_package_id)
         if not package:
             return error_response("本地试卷包不存在或无权访问", code=404, http_status_code=404)
 
-    return success_response(_local_package_to_dict(package))
+    result = _local_package_to_dict(package)
+    # 历史试卷包可能没有持久化空白卷 JSON。此时只能读取当前考试绑定的
+    # 空白试卷，确保 package(subject_id, exam_id) 与题目结构严格对应。
+    if not isinstance(result.get("blank_paper_json"), dict):
+        result["blank_paper_json"] = _bound_exam_blank_paper_json(exam)
+    return success_response(result)
+
+
+async def get_candidate_assignments(request: Request):
+    """读取试卷包中按考生保存的统一题目归属解析报告。"""
+    user, error = _current_teacher(request)
+    if error:
+        return error
+
+    subject_id, subject_id_error = _get_subject_id(request)
+    if subject_id_error:
+        return subject_id_error
+    exam_id, exam_id_error = _get_exam_id(request)
+    if exam_id_error:
+        return exam_id_error
+    local_package_id = _normalize_local_package_id(request.path_params.get("local_package_id"))
+    if not local_package_id:
+        return error_response("本地试卷包ID不正确", code=400, http_status_code=400)
+
+    requested_student_no = str(request.query_params.get("student_no") or "").strip()
+    _ensure_local_package_schema()
+    with get_db() as db:
+        package = await _get_owned_local_package(
+            db,
+            user["user_id"],
+            subject_id,
+            exam_id,
+            local_package_id,
+        )
+        if not package:
+            return error_response("本地试卷包不存在或无权访问", code=404, http_status_code=404)
+
+        records = list_candidate_assignments(db, local_package_id=package.local_package_id)
+        if requested_student_no:
+            records = [
+                record for record in records
+                if str(record.student_no or "").strip() == requested_student_no
+            ]
+
+    return success_response({
+        "local_package_id": package.local_package_id,
+        "package_id": f"local_{package.local_package_id}",
+        "package_name": package.package_name,
+        "paper_code": records[0].paper_code if records else None,
+        "count": len(records),
+        "assignments": [assignment_to_dict(record) for record in records],
+    })
+
+
+async def get_local_package_results_data(request: Request):
+    """Return a compact, mode-scoped payload for the trial/formal results pages."""
+    user, error = _current_teacher(request)
+    if error:
+        return error
+
+    subject_id, subject_id_error = _get_subject_id(request)
+    if subject_id_error:
+        return subject_id_error
+    exam_id, exam_id_error = _get_exam_id(request)
+    if exam_id_error:
+        return exam_id_error
+    local_package_id = _normalize_local_package_id(request.path_params.get("local_package_id"))
+    if not local_package_id:
+        return error_response("本地试卷包ID不正确", code=400, http_status_code=400)
+    mode = (request.query_params.get("mode") or "").strip().lower()
+    if mode not in {"trial", "formal"}:
+        return error_response("结果类型不正确", code=400, http_status_code=400)
+    requested_student_no = (request.query_params.get("student_no") or "").strip()
+    requested_standard_id = _to_int_or_none(request.query_params.get("standard_id"))
+
+    _ensure_local_package_schema()
+    _ensure_grading_record_schema()
+    with get_db() as db:
+        exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
+        if not exam:
+            return error_response("考试不存在或无权访问", code=404, http_status_code=404)
+
+        package_row = db.execute(
+            select(
+                BizLocalExamPackage.local_package_id,
+                BizLocalExamPackage.package_name,
+                BizLocalExamPackage.student_count,
+                BizLocalExamPackage.parsed_students,
+                BizLocalExamPackage.parsed_storage_path,
+            ).where(
+                BizLocalExamPackage.local_package_id == int(local_package_id),
+                BizLocalExamPackage.subject_id == subject_id,
+                BizLocalExamPackage.exam_id == exam_id,
+                _record_access_condition(BizLocalExamPackage, user["user_id"]),
+                BizLocalExamPackage.status == "active",
+            )
+        ).one_or_none()
+        if not package_row:
+            return error_response("本地试卷包不存在或无权访问", code=404, http_status_code=404)
+
+        effective_student_count = _effective_local_package_student_count(
+            db, package_row.local_package_id, package_row.student_count
+        )
+
+        task_query = select(BizExamGradingTask).where(
+                BizExamGradingTask.local_package_id == package_row.local_package_id,
+                _record_access_condition(BizExamGradingTask, user["user_id"], BizExamGradingTask.subject_id),
+            )
+        if requested_standard_id:
+            task_query = task_query.where(BizExamGradingTask.standard_id == requested_standard_id)
+        task = db.execute(task_query.order_by(BizExamGradingTask.created_at.desc(), BizExamGradingTask.task_id.desc())).scalars().first()
+        template_id = task.template_id if task else None
+        selected_standard_id = task.standard_id if task else requested_standard_id
+        template_row = db.execute(
+            select(BizExamGradingTemplate.template_name, BizExamGradingTemplate.template_items).where(
+                BizExamGradingTemplate.template_id == template_id,
+                _record_access_condition(BizExamGradingTemplate, user["user_id"]),
+            )
+        ).first() if template_id else None
+
+        parsed_students = package_row.parsed_students or []
+        students = []
+        sample_student = None
+        assignment_records = list_candidate_assignments(
+            db, local_package_id=package_row.local_package_id
+        )
+        assignment_student_json = {
+            str(record.student_no or "").strip(): (
+                (record.assignment_json or {}).get("student")
+                if isinstance(record.assignment_json, dict)
+                else None
+            )
+            for record in assignment_records
+            if str(record.student_no or "").strip()
+        }
+        for item in parsed_students if isinstance(parsed_students, list) else []:
+            if not isinstance(item, dict):
+                continue
+            student_no = str(
+                item.get("id")
+                or item.get("studentId")
+                or item.get("student_no")
+                or item.get("studentNo")
+                or ""
+            ).strip()
+            if not student_no:
+                continue
+            students.append({"student_no": student_no})
+            if requested_student_no and student_no == requested_student_no:
+                sample_student = {"student_no": student_no, "answer_json": item}
+                break
+            if not requested_student_no and sample_student is None:
+                # The first parsed answer provides question labels/text for the page.
+                sample_student = {"student_no": student_no, "answer_json": item}
+
+        # 33A 等 MCP 归属解析会识别出比 Word 内容解析更多的考生。结果页
+        # 的试卷数量必须按完整归属集合展示，缺少可读答卷内容的考生仍保留
+        # 一行，后续评分状态由评分记录决定。
+        if not requested_student_no:
+            known_student_nos = {item["student_no"] for item in students}
+            for student_no in sorted(assignment_student_json):
+                if student_no and student_no not in known_student_nos:
+                    students.append({"student_no": student_no})
+        elif not sample_student and requested_student_no in assignment_student_json:
+            sample_student = {
+                "student_no": requested_student_no,
+                "answer_json": assignment_student_json.get(requested_student_no) or {},
+            }
+        elif requested_student_no:
+            # 即使旧试卷包没有 parsed_students/归属报告，只要正式评分记录存在，
+            # 详情页也必须能打开该考生并读取评分记录。
+            sample_student = {"student_no": requested_student_no, "answer_json": {}}
+
+        record_columns = [
+            BizLocalGradingRecord.record_id,
+            BizLocalGradingRecord.local_package_id,
+            BizLocalGradingRecord.subject_id,
+            BizLocalGradingRecord.exam_id,
+            BizLocalGradingRecord.package_fingerprint,
+            BizLocalGradingRecord.student_no,
+            BizLocalGradingRecord.question_no,
+            BizLocalGradingRecord.question_label,
+            BizLocalGradingRecord.grading_mode,
+            BizLocalGradingRecord.mcp_service_id,
+            BizLocalGradingRecord.mcp_service_name,
+            BizLocalGradingRecord.template_id,
+            BizLocalGradingRecord.template_name,
+            BizLocalGradingRecord.standard_label,
+            BizLocalGradingRecord.standard_id,
+            BizLocalGradingRecord.standard_version_no,
+            BizLocalGradingRecord.question_version_no,
+            BizLocalGradingRecord.score,
+            BizLocalGradingRecord.max_score,
+            BizLocalGradingRecord.grading_desc,
+            BizLocalGradingRecord.question_text,
+            BizLocalGradingRecord.answer_text,
+            BizLocalGradingRecord.image_name,
+            BizLocalGradingRecord.needs_manual,
+            BizLocalGradingRecord.is_trial,
+            BizLocalGradingRecord.round_note,
+            BizLocalGradingRecord.round_starred,
+            BizLocalGradingRecord.creator_id,
+            BizLocalGradingRecord.graded_at,
+            BizLocalGradingRecord.updated_at,
+        ]
+        # 旧评分记录可能只把分数和评语保存在 MCP 原始结果中。结果列表
+        # 不需要读取大字段，考生详情请求则读取原始结果并按旧格式即时补齐。
+        if requested_student_no:
+            record_columns.append(BizLocalGradingRecord.mcp_raw_json)
+        records_query = select(*record_columns).where(
+            BizLocalGradingRecord.local_package_id == package_row.local_package_id,
+            _record_access_condition(BizLocalGradingRecord, user["user_id"]),
+            BizLocalGradingRecord.is_trial.is_(mode == "trial"),
+            *([BizLocalGradingRecord.student_no == requested_student_no] if requested_student_no else []),
+            # 结果汇总页按当前标准筛选；单个考生详情需要保留其正式评阅
+            # 历史记录（包括旧标准和标准为空的旧记录），否则会被误显示为未评。
+            *([
+                or_(
+                    BizLocalGradingRecord.standard_id == selected_standard_id,
+                    BizLocalGradingRecord.standard_id.is_(None),
+                )
+            ] if selected_standard_id and not requested_student_no else []),
+        ).order_by(BizLocalGradingRecord.graded_at.desc(), BizLocalGradingRecord.record_id.desc())
+        record_rows = db.execute(records_query).all()
+        creator_ids = {row.creator_id for row in record_rows}
+        creator_names = {}
+        if creator_ids:
+            user_rows = db.execute(
+                select(User.id, User.fullname, User.username).where(User.id.in_(creator_ids))
+            ).all()
+            creator_names = {
+                row[0]: (row[1] or row[2] or f"用户{row[0]}")
+                for row in user_rows
+            }
+
+        records = []
+        for row in record_rows:
+            raw_result = getattr(row, "mcp_raw_json", None)
+            score = (
+                float(row.score)
+                if row.score is not None
+                else _extract_result_score(raw_result)
+            )
+            grading_desc = row.grading_desc or _extract_result_comment(raw_result)
+            records.append({
+                "record_id": row.record_id,
+                "local_package_id": row.local_package_id,
+                "package_id": f"local_{row.local_package_id}",
+                "subject_id": row.subject_id,
+                "exam_id": row.exam_id,
+                "package_fingerprint": row.package_fingerprint,
+                "student_no": row.student_no,
+                "question_no": row.question_no,
+                "question_label": row.question_label,
+                "grading_mode": row.grading_mode,
+                "mcp_service_id": row.mcp_service_id,
+                "mcp_service_name": row.mcp_service_name,
+                "template_id": row.template_id,
+                "template_name": row.template_name,
+                "standard_label": row.standard_label,
+                "standard_id": row.standard_id,
+                "standard_version_no": row.standard_version_no,
+                "question_version_no": row.question_version_no,
+                "score": score,
+                "max_score": float(row.max_score) if row.max_score is not None else None,
+                "grading_desc": grading_desc,
+                "question_text": row.question_text,
+                "answer_text": row.answer_text,
+                "image_name": row.image_name,
+                "needs_manual": int(row.needs_manual or 0),
+                "is_trial": bool(row.is_trial),
+                "round_note": row.round_note,
+                "round_starred": bool(row.round_starred),
+                "creator_name": creator_names.get(row.creator_id, ""),
+                "graded_at": row.graded_at.strftime("%Y-%m-%d %H:%M:%S") if row.graded_at else None,
+                "updated_at": row.updated_at.strftime("%Y-%m-%d %H:%M:%S") if row.updated_at else None,
+            })
+
+        if not requested_student_no:
+            known_student_nos = {item["student_no"] for item in students}
+            for student_no in sorted({str(item.get("student_no") or "").strip() for item in records} - known_student_nos):
+                if student_no:
+                    students.append({"student_no": student_no})
+
+        # 明细请求附带考生答题结果文件夹的绝对路径，供教师端打开查看
+        answer_folder_path = ""
+        if requested_student_no:
+            try:
+                folder = _resolve_student_answer_folder(package_row, requested_student_no)
+                if folder and Path(folder).is_dir():
+                    answer_folder_path = str(Path(folder).resolve())
+            except Exception as folder_exc:
+                mcp_logger.warning(f"定位考生答题文件夹失败: {folder_exc}")
+
+    if requested_student_no:
+        students = [sample_student] if sample_student else []
+    elif sample_student:
+        students[0] = sample_student
+    return success_response({
+        "local_package_id": package_row.local_package_id,
+        "package_id": f"local_{package_row.local_package_id}",
+        "package_name": package_row.package_name,
+        "student_count": effective_student_count,
+        "template_id": template_id,
+        "template_name": template_row[0] if template_row else "",
+        "template_items": template_row[1] if template_row else [],
+        "standard_id": selected_standard_id,
+        # 明细请求只返回单个考生，不重复解析空白卷；首次结果页请求会携带结构，
+        # 前端随后复用当前 package 的结构计算总分。
+        # 详情请求也需要空白卷题干，用于补齐只有评分记录/文件归属而没有答卷文本的考生。
+        "blank_paper_json": _bound_exam_blank_paper_json(exam),
+        "answer_folder_path": answer_folder_path,
+        "students": students,
+        "records": records,
+    })
 
 
 async def import_local_package_reference_answers(request: Request):
@@ -5096,7 +6581,7 @@ async def get_local_package_file(request: Request):
 
 
 async def delete_local_package(request: Request):
-    """彻底删除本地试卷包业务记录及其评分记录。"""
+    """删除一次解析记录及其产物，保留答卷上传原始包。"""
     user, error = _current_teacher(request)
     if error:
         return error
@@ -5118,21 +6603,57 @@ async def delete_local_package(request: Request):
             if not package:
                 return error_response("本地试卷包不存在或无权删除", code=404, http_status_code=404)
 
-            records = db.execute(
-                select(BizLocalGradingRecord).where(
-                    BizLocalGradingRecord.local_package_id == package.local_package_id,
-                    BizLocalGradingRecord.creator_id == int(user["user_id"]),
+            storage_path = str(package.parsed_storage_path or "")
+            # 解析记录删除后，上传记录退回“待解析”，这样教师可以重新解析，
+            # 也明确区分“删除解析”和“删除试卷原包”。
+            upload_rows = db.execute(
+                select(BizPackageUpload).where(
+                    BizPackageUpload.local_package_id == package.local_package_id,
+                    BizPackageUpload.subject_id == subject_id,
+                    BizPackageUpload.exam_id == exam_id,
+                    _record_access_condition(BizPackageUpload, user["user_id"]),
                 )
             ).scalars().all()
-            for record in records:
-                db.delete(record)
+            for upload_row in upload_rows:
+                upload_row.local_package_id = None
+                upload_row.status = "uploaded"
+                upload_row.parse_error = None
+
+            db.execute(
+                BizExamGradingTask.__table__.delete().where(
+                    BizExamGradingTask.local_package_id == package.local_package_id,
+                    BizExamGradingTask.subject_id == subject_id,
+                    BizExamGradingTask.exam_id == exam_id,
+                )
+            )
+
+            db.execute(
+                BizLocalGradingRecord.__table__.delete().where(
+                    BizLocalGradingRecord.local_package_id == package.local_package_id,
+                    BizLocalGradingRecord.subject_id == subject_id,
+                    BizLocalGradingRecord.exam_id == exam_id,
+                )
+            )
+            delete_candidate_assignments(
+                db,
+                local_package_id=package.local_package_id,
+            )
             db.delete(package)
             db.commit()
     except SQLAlchemyError as exc:
         mcp_logger.error(f"彻底删除本地试卷包失败: {str(exc)}")
         return error_response(f"彻底删除本地试卷包失败: {str(exc)}", code=500, http_status_code=500)
 
-    return success_response(None, message="本地试卷包历史记录已删除", code=0)
+    if storage_path:
+        stored_root = (Path(settings.MCP_BASE_DIR) / storage_path).resolve()
+        base_root = Path(settings.MCP_BASE_DIR).resolve()
+        try:
+            stored_root.relative_to(base_root)
+        except ValueError:
+            stored_root = None
+        if stored_root and stored_root.exists():
+            shutil.rmtree(stored_root, ignore_errors=True)
+    return success_response(None, message="解析记录已删除，原始答卷包仍保留", code=0)
 
 
 async def get_local_package_structure(request: Request):
@@ -5177,18 +6698,124 @@ async def get_local_package_structure(request: Request):
             known_answer_key = f"supporting/{answer_key_name}"
         if blank_paper_name:
             known_blank_paper = f"supporting/{blank_paper_name}"
-        result = recognize_package_structure(
-            root, paper,
-            known_answer_key=known_answer_key,
-            known_blank_paper=known_blank_paper,
-        )
-        # 附带解析报告（结构序列化产物），供前端报告弹窗展示
+        # 解析阶段已生成教师可读报告快照。报告页只需要这份报告；再次调用
+        # recognize_package_structure 会递归遍历整个上传目录，对大包尤其慢。
+        # 旧包或快照损坏时仍走原识别逻辑，保证兼容。
         parse_report_path = root / "parsed" / "parse-report.json"
+        result = None
         if parse_report_path.is_file():
             try:
-                result["parse_report"] = json.loads(parse_report_path.read_text(encoding="utf-8"))
+                cached_report = json.loads(parse_report_path.read_text(encoding="utf-8"))
+                if isinstance(cached_report, dict):
+                    summary = cached_report.get("summary") or {}
+                    files = cached_report.get("files") or {}
+                    result = {
+                        "status": "success",
+                        "diagnostics": {
+                            "matchedLayout": summary.get("matchedLayout"),
+                            "candidateCount": summary.get("candidateCount", 0),
+                            "blankCount": summary.get("blankCandidateCount", 0),
+                            "answerKeyFound": bool(files.get("answerKey")),
+                            "ignoredCount": len(files.get("ignored") or []),
+                        },
+                        "parse_report": cached_report,
+                    }
             except (OSError, json.JSONDecodeError) as report_exc:
-                mcp_logger.warning(f"解析报告读取失败: {report_exc}")
+                mcp_logger.warning(f"解析报告快照读取失败，回退目录识别: {report_exc}")
+        if result is None:
+            result = recognize_package_structure(
+                root, paper,
+                known_answer_key=known_answer_key,
+                known_blank_paper=known_blank_paper,
+            )
+        # 附带解析报告（结构序列化产物），供前端报告弹窗展示
+        if parse_report_path.is_file():
+            if "parse_report" not in result:
+                try:
+                    result["parse_report"] = json.loads(parse_report_path.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError) as report_exc:
+                    mcp_logger.warning(f"解析报告读取失败: {report_exc}")
+        # 统一归属结果覆盖原始内容解析统计，同时保留原始数量，便于排查
+        # 内容解析与文件归属两套结果的差异。
+        assignment_result = None
+        cached_summary = (
+            result.get("parse_report", {}).get("summary", {})
+            if isinstance(result.get("parse_report"), dict)
+            else {}
+        )
+        assignment_count = cached_summary.get("assignmentCandidateCount")
+        assignment_blank_count = cached_summary.get("assignmentBlankCandidateCount")
+        # 归属统计是否真实存在：缓存快照带统计、或归属产物存在才视为已抽取。
+        assignment_has_data = assignment_count is not None or assignment_blank_count is not None
+        # 老快照没有归属统计时才读完整归属产物；新快照避免加载可能包含
+        # 数百名考生明细的大 JSON，只为取得两个计数。
+        if assignment_count is None or assignment_blank_count is None:
+            assignment_result = load_candidate_assignments_artifact(root)
+            if isinstance(assignment_result, dict):
+                assignment_has_data = True
+            assignment_summary = assignment_result.get("summary") if isinstance(assignment_result, dict) else None
+            if assignment_count is None and isinstance(assignment_summary, dict):
+                assignment_count = assignment_summary.get("assignedCandidateCount")
+                if assignment_count is None:
+                    assignment_count = assignment_summary.get("candidateCount")
+            if assignment_blank_count is None and isinstance(assignment_summary, dict):
+                assignment_blank_count = assignment_summary.get("blankCandidateCount")
+            if assignment_blank_count is None and isinstance(assignment_result, dict):
+                assignment_blank_count = sum(
+                    1 for item in assignment_result.get("students") or []
+                    if isinstance(item, dict) and item.get("isBlank")
+                )
+        if assignment_count is None:
+            persisted_assignments = list_candidate_assignments(db, local_package_id=package.local_package_id)
+            assignment_count = len(persisted_assignments)
+            if persisted_assignments:
+                assignment_has_data = True
+        # 空文件夹只进入解析报告，不写入可评分的归属表。空白数量必须以
+        # 结构识别器已经确认的“考生目录”清单为准，不能递归扫描所有空目录：
+        # 考生目录下的空子目录、工程目录等也可能包含学号片段，会被误计为考生。
+        if isinstance(result.get("parse_report"), dict) and result.get("manifest"):
+            manifest_candidates = ((result.get("manifest") or {}).get("candidates") or {})
+            resolved_candidates = manifest_candidates.get("resolved")
+            if isinstance(resolved_candidates, list):
+                blank_candidates = [
+                    item for item in resolved_candidates
+                    if isinstance(item, dict) and item.get("isBlank")
+                ]
+                # resolved 已按考生目录归一化；仍按 candidateId/answerRoot 去重，
+                # 兼容历史包中同一考生被不同层级规则重复命中的情况。
+                blank_keys = set()
+                empty_folder_ids = []
+                for item in blank_candidates:
+                    candidate_id = str(item.get("candidateId") or "").strip()
+                    answer_root = str(item.get("answerRoot") or "").strip()
+                    key = candidate_id or answer_root
+                    if not key or key in blank_keys:
+                        continue
+                    blank_keys.add(key)
+                    if candidate_id:
+                        empty_folder_ids.append(candidate_id)
+                assignment_blank_count = len(blank_keys)
+                issues = result["parse_report"].setdefault("issues", {})
+                issues["emptyFolderCandidateCount"] = assignment_blank_count
+                issues["emptyFolderCandidates"] = sorted(set(empty_folder_ids))[:200]
+        if assignment_count is not None and assignment_has_data and isinstance(result.get("parse_report"), dict):
+            # 归属未执行（答案抽取 pending）时不覆盖：candidateCount 保留
+            # 内容解析出的考生数，避免报告显示 0 考生造成"解析失败"误解。
+            report = result["parse_report"]
+            summary = report.setdefault("summary", {})
+            summary["contentCandidateCount"] = summary.get("candidateCount", 0)
+            # 报告总数包含空文件夹考生；题目归属折叠列表只展示可归属的
+            # 考生，因此另保留 assignmentCandidateCount 供列表使用。
+            summary["candidateCount"] = int(assignment_count) + int(assignment_blank_count or 0)
+            summary["assignmentCandidateCount"] = int(assignment_count)
+            summary["assignmentSource"] = (
+                assignment_result.get("source")
+                if isinstance(assignment_result, dict)
+                else cached_summary.get("assignmentSource")
+            )
+            summary["assignmentBlankCandidateCount"] = int(assignment_blank_count or 0)
+            # 解析报告的“识别考生”包含空文件夹；空白试卷数量单独展示。
+            summary["blankCandidateCount"] = int(assignment_blank_count or 0)
         return _success_response_with_data(result)
 
 
@@ -5212,22 +6839,27 @@ async def list_local_grading_records(request: Request):
     local_package_id = _normalize_local_package_id(request.path_params.get("local_package_id"))
     if not local_package_id:
         return error_response("本地试卷包ID不正确", code=400, http_status_code=400)
+    include_raw = request.query_params.get("include_raw") != "0"
 
     _ensure_local_package_schema()
+    _ensure_grading_record_schema()
     with get_db() as db:
         package = await _get_owned_local_package(db, user["user_id"], subject_id, exam_id, local_package_id)
         if not package:
             return error_response("本地试卷包不存在或无权访问", code=404, http_status_code=404)
         query = select(BizLocalGradingRecord).where(
             BizLocalGradingRecord.local_package_id == package.local_package_id,
-            BizLocalGradingRecord.creator_id == int(user["user_id"]),
+            _record_access_condition(BizLocalGradingRecord, user["user_id"]),
         )
         student_no = (request.query_params.get("student_no") or "").strip()
         question_no = (request.query_params.get("question_no") or "").strip()
+        standard_id = _to_int_or_none(request.query_params.get("standard_id"))
         if student_no:
             query = query.where(BizLocalGradingRecord.student_no == student_no)
         if question_no:
             query = query.where(BizLocalGradingRecord.question_no == question_no)
+        if standard_id:
+            query = query.where(BizLocalGradingRecord.standard_id == standard_id)
         # 先只按主键排序（小字段 filesort），再取整行，避免大文本记录
         # 触发 MySQL "Out of sort memory"。
         ordered_ids = db.execute(
@@ -5235,11 +6867,12 @@ async def list_local_grading_records(request: Request):
             .order_by(BizLocalGradingRecord.graded_at.desc())
         ).scalars().all()
         if ordered_ids:
-            rows = db.execute(
-                select(BizLocalGradingRecord).where(
+            record_query = select(BizLocalGradingRecord).where(
                     BizLocalGradingRecord.record_id.in_(list(ordered_ids))
                 )
-            ).scalars().all()
+            if not include_raw:
+                record_query = record_query.options(defer(BizLocalGradingRecord.mcp_raw_json))
+            rows = db.execute(record_query).scalars().all()
             by_id = {record.record_id: record for record in rows}
             records = [by_id[record_id] for record_id in ordered_ids if record_id in by_id]
         else:
@@ -5257,7 +6890,7 @@ async def list_local_grading_records(request: Request):
             }
 
     return success_response([
-        _grading_record_to_dict(record, creator_names.get(record.creator_id, ""))
+        _grading_record_to_dict(record, creator_names.get(record.creator_id, ""), include_raw=include_raw)
         for record in records
     ])
 
@@ -5302,7 +6935,7 @@ async def update_local_grading_round(request: Request):
             select(BizLocalGradingRecord).where(
                 BizLocalGradingRecord.record_id.in_(record_ids),
                 BizLocalGradingRecord.local_package_id == package.local_package_id,
-                BizLocalGradingRecord.creator_id == int(user["user_id"]),
+                _record_access_condition(BizLocalGradingRecord, user["user_id"]),
             )
         ).scalars().all()
         if not records:
@@ -5350,7 +6983,7 @@ async def delete_local_grading_records(request: Request):
             select(BizLocalGradingRecord).where(
                 BizLocalGradingRecord.record_id.in_(record_ids),
                 BizLocalGradingRecord.local_package_id == package.local_package_id,
-                BizLocalGradingRecord.creator_id == int(user["user_id"]),
+                _record_access_condition(BizLocalGradingRecord, user["user_id"]),
                 BizLocalGradingRecord.is_trial == True,  # noqa: E712
             )
         ).scalars().all()
@@ -5390,6 +7023,7 @@ async def save_local_grading_records(request: Request):
 
     try:
         with get_db() as db:
+            _ensure_grading_record_schema()
             package = await _get_owned_local_package(db, user["user_id"], subject_id, exam_id, local_package_id)
             if not package:
                 return error_response("本地试卷包不存在或无权访问", code=404, http_status_code=404)
@@ -5431,6 +7065,48 @@ async def save_local_grading_records(request: Request):
         return error_response(f"保存本地评分结果失败: {str(exc)}", code=500, http_status_code=500)
 
     return success_response(result, message="评分结果保存成功", code=0)
+
+
+async def open_student_answer_folder(request: Request):
+    """在服务器所在机器的资源管理器中打开考生的答题结果文件夹。
+
+    本平台为教师本机部署（浏览器与后端同机），点击链接时由后端调用系统
+    打开对应文件夹；跨机器部署时打开的是后端所在机器的资源管理器。
+    """
+    user, error = _current_teacher(request)
+    if error:
+        return error
+
+    subject_id, subject_id_error = _get_subject_id(request)
+    if subject_id_error:
+        return subject_id_error
+    exam_id, exam_id_error = _get_exam_id(request)
+    if exam_id_error:
+        return exam_id_error
+    local_package_id = _normalize_local_package_id(request.path_params.get("local_package_id"))
+    if not local_package_id:
+        return error_response("本地试卷包ID不正确", code=400, http_status_code=400)
+    student_no = (request.query_params.get("student_no") or "").strip()
+    if not student_no:
+        return error_response("缺少考生信息", code=400, http_status_code=400)
+
+    _ensure_local_package_schema()
+    with get_db() as db:
+        package = await _get_owned_local_package(db, user["user_id"], subject_id, exam_id, local_package_id)
+        if not package:
+            return error_response("本地试卷包不存在或无权访问", code=404, http_status_code=404)
+        folder = _resolve_student_answer_folder(package, student_no)
+        if not folder or not Path(folder).is_dir():
+            return error_response("未找到该考生的答题结果文件夹", code=404, http_status_code=404)
+        folder_path = str(Path(folder).resolve())
+        try:
+            if hasattr(os, "startfile"):
+                os.startfile(folder_path)  # Windows：资源管理器打开
+            else:
+                subprocess.Popen(["xdg-open", folder_path])
+        except Exception as exc:
+            return error_response(f"打开文件夹失败: {exc}", code=500, http_status_code=500)
+        return success_response({"path": folder_path})
 
 
 async def local_grading_records(request: Request):
@@ -5482,8 +7158,8 @@ async def list_all_packages(request: Request):
             .join(BizExam, BizExam.id == BizExamPackage.exam_id)
             .join(BizSubject, BizSubject.subject_id == BizExam.subject_id)
             .where(
-                BizExam.creator_id == int(user["user_id"]),
-                BizSubject.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExam, user["user_id"]),
+                _subject_access_condition(user["user_id"]),
             )
         )
         if subject_id:
@@ -5538,10 +7214,10 @@ async def list_all_packages(request: Request):
             .join(BizExam, BizExam.id == BizLocalExamPackage.exam_id)
             .join(BizSubject, BizSubject.subject_id == BizLocalExamPackage.subject_id)
             .where(
-                BizLocalExamPackage.creator_id == int(user["user_id"]),
+                _record_access_condition(BizLocalExamPackage, user["user_id"]),
                 BizLocalExamPackage.status == "active",
-                BizExam.creator_id == int(user["user_id"]),
-                BizSubject.creator_id == int(user["user_id"]),
+                _record_access_condition(BizExam, user["user_id"]),
+                _subject_access_condition(user["user_id"]),
             )
         )
         if subject_id:
@@ -5560,6 +7236,21 @@ async def list_all_packages(request: Request):
             BizLocalExamPackage.local_package_id.desc(),
         )).all()
         for row in local_rows:
+            display_student_count = row.student_count
+            if row.parsed_storage_path:
+                assignment_result = load_candidate_assignments_artifact(
+                    Path(settings.MCP_BASE_DIR) / row.parsed_storage_path
+                )
+                if isinstance(assignment_result, dict) and isinstance(assignment_result.get("summary"), dict):
+                    try:
+                        assignment_summary = assignment_result.get("summary") or {}
+                        display_student_count = int(
+                            assignment_summary.get("assignedCandidateCount")
+                            if assignment_summary.get("assignedCandidateCount") is not None
+                            else assignment_summary.get("candidateCount")
+                        )
+                    except (TypeError, ValueError):
+                        pass
             packages.append({
                 "package_id": f"local_{row.local_package_id}",
                 "local_package_id": row.local_package_id,
@@ -5569,8 +7260,8 @@ async def list_all_packages(request: Request):
                 "subject_no": row.subject_no,
                 "subject_name": row.subject_name,
                 "exam_name": row.exam_name,
-                "package_name": row.package_name,
-                "student_count": row.student_count,
+                "package_name": _display_parsed_package_name(row.package_name, row.created_at),
+                "student_count": display_student_count,
                 "extract_path": row.parsed_storage_path or "parsed",
                 "uploaded_at": (
                     row.created_at.strftime("%Y-%m-%d %H:%M:%S")
@@ -5578,6 +7269,482 @@ async def list_all_packages(request: Request):
                 ),
             })
     return success_response(packages)
+
+
+async def answer_uploads(request: Request):
+    user, error = _current_teacher(request)
+    if error:
+        return error
+    if request.method == "GET":
+        with get_db() as db:
+            rows = db.execute(
+                select(BizPackageUpload, BizSubject, BizExam)
+                .join(BizSubject, BizSubject.subject_id == BizPackageUpload.subject_id)
+                .join(BizExam, BizExam.id == BizPackageUpload.exam_id)
+                .where(
+                    _subject_access_condition(user["user_id"]),
+                    _record_access_condition(BizPackageUpload, user["user_id"]),
+                )
+                .order_by(BizPackageUpload.upload_id.desc())
+            ).all()
+            return success_response([{
+                "upload_id": row.upload_id, "package_name": row.package_name,
+                "subject_id": row.subject_id, "subject_name": subject.subject_name,
+                "exam_id": row.exam_id, "exam_name": exam.exam_name,
+                "status": row.status, "parse_error": row.parse_error,
+                "assignment_status": row.assignment_status,
+                "assignment_error": row.assignment_error,
+                "local_package_id": row.local_package_id,
+                "storage_path": row.storage_path,
+                "uploaded_at": row.created_at.strftime("%Y-%m-%d %H:%M:%S"),
+            } for row, subject, exam in rows])
+
+    if request.method == "DELETE":
+        try:
+            upload_id = int(request.query_params.get("upload_id") or request.path_params.get("upload_id"))
+        except (TypeError, ValueError):
+            return error_response("上传记录ID不正确", code=400, http_status_code=400)
+        try:
+            with get_db() as db:
+                item = db.execute(select(BizPackageUpload).where(
+                    BizPackageUpload.upload_id == upload_id,
+                    _record_access_condition(BizPackageUpload, user["user_id"]),
+                )).scalar_one_or_none()
+                if not item:
+                    return error_response("上传记录不存在或无权删除", code=404, http_status_code=404)
+                storage_path = str(item.storage_path or "")
+                local_package_id = _to_int_or_none(item.local_package_id)
+                local_storage_path = None
+                if local_package_id:
+                    local_package = db.execute(select(BizLocalExamPackage).where(
+                        BizLocalExamPackage.local_package_id == local_package_id,
+                        BizLocalExamPackage.subject_id == item.subject_id,
+                        BizLocalExamPackage.exam_id == item.exam_id,
+                    )).scalar_one_or_none()
+                    if local_package:
+                        local_storage_path = str(local_package.parsed_storage_path or "")
+                        delete_candidate_assignments(
+                            db,
+                            local_package_id=local_package_id,
+                        )
+                        db.execute(BizLocalGradingRecord.__table__.delete().where(
+                            BizLocalGradingRecord.local_package_id == local_package_id,
+                        ))
+                        db.delete(local_package)
+                db.delete(item)
+                db.commit()
+            if storage_path:
+                stored_root = (Path(settings.MCP_BASE_DIR) / storage_path).resolve()
+                base_root = Path(settings.MCP_BASE_DIR).resolve()
+                try:
+                    stored_root.relative_to(base_root)
+                except ValueError:
+                    stored_root = None
+                if stored_root and stored_root.exists():
+                    shutil.rmtree(stored_root, ignore_errors=True)
+                if local_storage_path:
+                    local_root = (Path(settings.MCP_BASE_DIR) / local_storage_path).resolve()
+                    try:
+                        local_root.relative_to(base_root)
+                    except ValueError:
+                        local_root = None
+                    if local_root and local_root.exists():
+                        shutil.rmtree(local_root, ignore_errors=True)
+        except SQLAlchemyError as exc:
+            mcp_logger.error(f"删除答卷上传记录失败: {str(exc)}")
+            return error_response(f"删除答卷上传记录失败: {str(exc)}", code=500, http_status_code=500)
+        return success_response(None, message="答卷上传记录已删除", code=0)
+
+    try:
+        form = await request.form(max_files=20000, max_fields=10000, max_part_size=512 * 1024 * 1024)
+    except Exception as exc:
+        mcp_logger.warning(f"解析答卷上传请求失败: {str(exc)}")
+        return error_response(f"上传数据解析失败: {str(exc)}", code=400, http_status_code=400)
+    subject_id = _to_int_or_none(form.get("subject_id"))
+    exam_id = _to_int_or_none(form.get("exam_id"))
+    package_name = str(form.get("package_name") or "").strip()
+    files = form.getlist("files")
+    if not subject_id or not exam_id or not package_name or not files:
+        return error_response("请选择科目、考试并上传试卷包", code=400, http_status_code=400)
+    folder_paths: list[str] = []
+    raw_folder_paths = form.get("folder_paths")
+    if raw_folder_paths:
+        try:
+            parsed_folder_paths = json.loads(str(raw_folder_paths))
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return error_response("试卷包目录清单格式不正确", code=400, http_status_code=400)
+        if not isinstance(parsed_folder_paths, list):
+            return error_response("试卷包目录清单格式不正确", code=400, http_status_code=400)
+        for value in parsed_folder_paths:
+            relative = str(value or "").replace("\\", "/").strip("/")
+            path = Path(relative)
+            if not relative or path.is_absolute() or ".." in path.parts:
+                return error_response("试卷包包含无效目录路径", code=400, http_status_code=400)
+            folder_paths.append("/".join(path.parts))
+    with get_db() as db:
+        exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
+        if not exam:
+            return error_response("考试不存在或无权访问", code=404, http_status_code=404)
+
+        root = Path(settings.MCP_BASE_DIR) / "data" / "teacher_scoring" / "uploads" / uuid4().hex
+        root.mkdir(parents=True, exist_ok=False)
+        try:
+            for upload in files:
+                filename = str(getattr(upload, "filename", "") or "").replace("\\", "/")
+                relative = Path(filename)
+                if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+                    raise ValueError("试卷包包含无效文件路径")
+                target = root.joinpath(*relative.parts)
+                target.parent.mkdir(parents=True, exist_ok=True)
+                await _save_upload_file_stream(upload, target)
+            # 浏览器上传只会提交文件，不会把空目录作为 multipart 部分发送。
+            # 额外保存目录清单，确保没有任何作答文件的考生目录在解析时
+            # 仍能被识别为“空白试卷考生”。
+            for relative in sorted(set(folder_paths), key=lambda item: (item.count("/"), item)):
+                (root / relative).mkdir(parents=True, exist_ok=True)
+            item = BizPackageUpload(subject_id=subject_id, exam_id=exam_id, creator_id=int(user["user_id"]),
+                                    package_name=package_name, storage_path=root.relative_to(settings.MCP_BASE_DIR).as_posix())
+            db.add(item)
+            db.commit()
+            return success_response({"upload_id": item.upload_id}, "上传成功", code=0)
+        except (OSError, ValueError, SQLAlchemyError) as exc:
+            db.rollback()
+            shutil.rmtree(root, ignore_errors=True)
+            mcp_logger.error(f"保存答卷上传失败: {str(exc)}")
+            return error_response(f"保存答卷上传失败: {str(exc)}", code=400, http_status_code=400)
+
+
+async def parse_answer_upload(request: Request):
+    """从答卷上传记录启动完整解析，并生成本地试卷包及 33A 归属结果。"""
+    user, error = _current_teacher(request)
+    if error:
+        return error
+    upload_id = _to_int_or_none(request.path_params.get("upload_id"))
+    if not upload_id:
+        return error_response("上传记录ID不正确", code=400, http_status_code=400)
+    # 前端解析请求可携带阅卷标准结构快照（paper_structure_json，含教师
+    # 新增/修正的题目）：有效时优先于空白卷解析结果作为试卷结构来源，
+    # 解析报告题目数、空白考生模板与弱结构考生骨架随之反映快照。
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    structure_snapshot = body.get("paper_structure_json") if isinstance(body, dict) else None
+    if not (isinstance(structure_snapshot, dict) and structure_snapshot.get("大题")):
+        structure_snapshot = None
+
+    with get_db() as db:
+        upload = db.execute(select(BizPackageUpload).where(
+            BizPackageUpload.upload_id == upload_id,
+            _record_access_condition(BizPackageUpload, user["user_id"]),
+        )).scalar_one_or_none()
+        if not upload:
+            return error_response("上传记录不存在或无权解析", code=404, http_status_code=404)
+        if upload.status == "parsing":
+            return error_response("该答卷包正在解析中", code=409, http_status_code=409)
+        subject_id, exam_id = upload.subject_id, upload.exam_id
+        existing_local_package_id = _to_int_or_none(upload.local_package_id)
+        package_name, storage_path = upload.package_name, str(upload.storage_path or "").strip()
+        upload.status, upload.parse_error = "parsing", None
+        db.commit()
+
+    base_root = Path(settings.MCP_BASE_DIR).resolve()
+    package_root = (base_root / storage_path).resolve()
+    try:
+        package_root.relative_to(base_root)
+    except ValueError:
+        package_root = None
+    if package_root is None or not package_root.is_dir():
+        with get_db() as db:
+            row = db.execute(select(BizPackageUpload).where(BizPackageUpload.upload_id == upload_id)).scalar_one_or_none()
+            if row:
+                row.status, row.parse_error = "failed", "已上传的试卷包目录不存在"
+                db.commit()
+        return error_response("已上传的试卷包目录不存在", code=404, http_status_code=404)
+
+    token = uuid4().hex
+    stage_dir = LOCAL_PACKAGE_STAGE_DIR / str(user["user_id"]) / token
+    input_dir, parsed_dir = stage_dir / "input", stage_dir / "parsed"
+    input_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        # 上传阶段会保留目录清单和 ZIP 空目录；复制到解析暂存目录时也要
+        # 先恢复这些目录，否则空文件夹考生会在解析入口再次丢失。
+        for source_dir in package_root.rglob("*"):
+            if not source_dir.is_dir():
+                continue
+            relative_dir = source_dir.relative_to(package_root)
+            if relative_dir.parts:
+                (input_dir / relative_dir).mkdir(parents=True, exist_ok=True)
+        for source in package_root.rglob("*"):
+            if not source.is_file():
+                continue
+            relative = source.relative_to(package_root)
+            if source.suffix.lower() == ".zip":
+                with zipfile.ZipFile(source) as archive:
+                    for member in archive.infolist():
+                        member_path = Path(member.filename.replace("\\", "/"))
+                        if member_path.is_absolute() or ".." in member_path.parts:
+                            continue
+                        safe_parts = [part for part in member_path.parts if part not in ("", ".")]
+                        if not safe_parts:
+                            continue
+                        target = input_dir.joinpath(*safe_parts)
+                        if member.is_dir():
+                            target.mkdir(parents=True, exist_ok=True)
+                            continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with archive.open(member) as source_stream, target.open("wb") as target_stream:
+                            _copy_stream_in_chunks(source_stream, target_stream)
+                continue
+            target = input_dir / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+
+        with get_db() as db:
+            exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
+            # 11 系合并卷：标准条目（题干含要求标签）用于考生答卷文档的
+            # 对位——每份答卷文档对位到一条标准条目，作为一道题目。
+            standard_items_for_alignment: list[dict[str, Any]] = []
+            latest_standard = db.execute(
+                select(BizExamGradingStandard).where(
+                    BizExamGradingStandard.exam_id == exam_id,
+                    _record_access_condition(BizExamGradingStandard, user["user_id"]),
+                ).order_by(BizExamGradingStandard.version_no.desc(), BizExamGradingStandard.standard_id.desc())
+            ).scalars().first()
+            if latest_standard is not None:
+                _resolve_all_standard_items_for_versions(db, [latest_standard], subject_id, exam_id, user["user_id"])
+                for item in getattr(latest_standard, "_resolved_standard_items", None) or []:
+                    if isinstance(item, dict) and str(item.get("question_no") or "").strip():
+                        standard_items_for_alignment.append({
+                            "question_no": str(item.get("question_no")),
+                            "question_text": str(item.get("question_text") or ""),
+                        })
+        if not exam:
+            raise ValueError("考试不存在或无权访问")
+        blank_path = None
+        if exam.blank_paper_path:
+            configured = (base_root / str(exam.blank_paper_path)).resolve()
+            try:
+                configured.relative_to(base_root)
+            except ValueError:
+                configured = None
+            if configured and configured.is_file():
+                blank_path = stage_dir / "supporting" / configured.name
+                blank_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(configured, blank_path)
+        if not blank_path or not blank_path.is_file():
+            raise ValueError("当前考试���未上传空白试卷，请先到考试管理中上传空白试卷")
+
+        all_inputs = [path for path in input_dir.rglob("*") if path.is_file()]
+        inferred_paper = infer_paper_prefix(input_dir)
+        answer_path = next((path for path in all_inputs if _is_answer_supporting_document(path)), None)
+        student_documents = [path for path in all_inputs if _is_student_answer_document(path) and not _is_answer_supporting_document(path) and not _is_blank_supporting_document(path)]
+        if str(inferred_paper or "").strip().upper().startswith("11"):
+            # 11 系合并卷：考生的 Excel 答卷文档也是作答文档，参与解析出题
+            student_documents = student_documents + [
+                path for path in all_inputs
+                if path.suffix.lower() in EXCEL_ANSWER_SUFFIXES
+                and _path_contains_student_id(path)
+                and not _is_answer_supporting_document(path)
+                and not _is_blank_supporting_document(path)
+            ]
+        existing_json = next((path for path in all_inputs if path.suffix.lower() == ".json"), None)
+        blank_parsed = parse_blank_paper(blank_path, parsed_dir)
+        blank_paper_document, blank_paper_images = blank_parsed.get("blank_paper_json"), blank_parsed.get("images") or []
+        if structure_snapshot is not None:
+            # 阅卷标准结构快照优先：覆盖落盘的 blank-paper.json，统一结构、
+            # 解析报告题目数、空白考生模板与弱结构骨架都来自快照（含新增题）；
+            # 参考图片仍取自空白卷解析产物（快照节点引用同名图片文件）。
+            blank_paper_document = structure_snapshot
+            (parsed_dir / "blank-paper.json").write_text(
+                json.dumps(structure_snapshot, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        # 目录清单只保留实际考生目录，不能递归把考生提交的工程子目录
+        # （例如 Unity/Library 下的目录）当成新的考生。
+        # 不只从有文件的文档反推考生目录：空的 KS 目录也属于试卷包解析结果，
+        # 需要保留在解析报告中供教师核对。上传阶段已经保存了这些目录，
+        # 这里从恢复后的 input 目录重新收集学号目录。
+        folder_paths = set()
+        folder_paths = _collect_candidate_folder_paths(input_dir, inferred_paper)
+        known_answer_key_rel = answer_path.relative_to(stage_dir).as_posix() if answer_path else None
+        known_blank_paper_rel = blank_path.relative_to(stage_dir).as_posix()
+        parsed = process_package_documents(
+            student_documents=student_documents, existing_json=existing_json, input_files=all_inputs,
+            output_dir=parsed_dir, input_root=input_dir, folder_paths=folder_paths,
+            blank_paper_document=blank_paper_document, paper=inferred_paper,
+            standard_items_for_alignment=standard_items_for_alignment,
+            structure_from_standard=structure_snapshot is not None,
+            llm_options={"enabled": bool(settings.REFERENCE_PARSER_LLM_ENABLED and str(settings.REFERENCE_PARSER_LLM_API_KEY or "").strip()), "provider": settings.REFERENCE_PARSER_LLM_PROVIDER, "model": settings.REFERENCE_PARSER_LLM_MODEL, "api_key": settings.REFERENCE_PARSER_LLM_API_KEY, "timeout": settings.REFERENCE_PARSER_LLM_TIMEOUT},
+        )
+        serialized = serialize_package(stage_dir, paper=inferred_paper, known_answer_key=known_answer_key_rel, known_blank_paper=known_blank_paper_rel, structure_source="paper_structure" if structure_snapshot else None)
+        image_manifest = []
+        for item in [*parsed["images"], *blank_paper_images]:
+            copied = dict(item)
+            copied["storage_path"] = str(Path(copied["storage_path"]).relative_to(stage_dir)).replace("\\", "/")
+            image_manifest.append(copied)
+
+        with get_db() as db:
+            package = None
+            if existing_local_package_id:
+                package = db.execute(
+                    select(BizLocalExamPackage).where(
+                        BizLocalExamPackage.local_package_id == existing_local_package_id,
+                        BizLocalExamPackage.subject_id == subject_id,
+                        BizLocalExamPackage.exam_id == exam_id,
+                        _record_access_condition(BizLocalExamPackage, user["user_id"]),
+                    )
+                ).scalar_one_or_none()
+            if package is None:
+                package = BizLocalExamPackage(
+                    subject_id=subject_id,
+                    exam_id=exam_id,
+                    creator_id=int(user["user_id"]),
+                )
+                db.add(package)
+            # 同一上传记录重复解析时覆盖原本地解析记录，保持 local_package_id 不变，
+            # 避免任务选择列表产生重复试卷包。
+            package.package_name = _parsed_package_name(package_name)
+            package.package_fingerprint = f"uploaded_{upload_id}_{token}"
+            package.quick_fingerprint = None
+            package.file_fingerprint = None
+            package.student_no_hash = None
+            package.folder_name = None
+            package.json_file_name = None
+            package.json_file_size = None
+            package.student_count = len(parsed["students"])
+            package.image_count = len(image_manifest)
+            package.word_document_count = sum(
+                1 for path in student_documents if path.suffix.lower() in DOCUMENT_WORD_SUFFIXES
+            )
+            package.total_file_size = None
+            package.total_image_size = None
+            package.total_word_size = None
+            package.structure_summary = {
+                "folder_name": package_name,
+                "answer_key_name": answer_path.name if answer_path else None,
+                "blank_paper_name": blank_path.name,
+            }
+            package.answer_index = []
+            package.file_manifest = []
+            package.parsed_students = parsed["students"]
+            package.parsed_image_manifest = image_manifest
+            package.reference_answers = None
+            package.answer_key_json = None
+            package.blank_paper_json = blank_paper_document
+            package.status = "active"
+            db.flush()
+            db.commit()
+            db.refresh(package)
+
+        final_dir = LOCAL_PACKAGE_DATA_DIR / str(user["user_id"]) / str(package.local_package_id)
+        final_dir.parent.mkdir(parents=True, exist_ok=True)
+        if final_dir.exists():
+            shutil.rmtree(final_dir)
+        shutil.move(str(stage_dir), str(final_dir))
+        with get_db() as db:
+            stored = db.execute(select(BizLocalExamPackage).where(BizLocalExamPackage.local_package_id == package.local_package_id)).scalar_one()
+            stored.parsed_storage_path = final_dir.relative_to(base_root).as_posix()
+            row = db.execute(select(BizPackageUpload).where(BizPackageUpload.upload_id == upload_id)).scalar_one()
+            row.status, row.local_package_id, row.parse_error = "parsed", package.local_package_id, None
+            row.assignment_status, row.assignment_error = "pending", None
+            db.commit()
+            result = _local_package_to_dict(stored)
+        return success_response({"upload_id": upload_id, "package": result, "parse_report": (serialized.get("report") or {}).get("summary")}, message="答卷包解析成功", code=0)
+    except Exception as exc:
+        shutil.rmtree(stage_dir, ignore_errors=True)
+        with get_db() as db:
+            row = db.execute(select(BizPackageUpload).where(BizPackageUpload.upload_id == upload_id)).scalar_one_or_none()
+            if row:
+                row.status, row.parse_error = "failed", str(exc)
+                db.commit()
+        mcp_logger.exception(f"从已上传答卷包解析失败: {exc}")
+        bad = isinstance(exc, (ValueError, RuntimeError, zipfile.BadZipFile))
+        return error_response(f"答卷包解析失败: {exc}", code=400 if bad else 500, http_status_code=400 if bad else 500)
+
+
+async def extract_answer_upload_assignments(request: Request):
+    """独立执行已解析答卷包的考生题目归属抽取。"""
+    user, error = _current_teacher(request)
+    if error:
+        return error
+    upload_id = _to_int_or_none(request.path_params.get("upload_id"))
+    if not upload_id:
+        return error_response("上传记录ID不正确", code=400, http_status_code=400)
+
+    with get_db() as db:
+        upload = db.execute(select(BizPackageUpload).where(
+            BizPackageUpload.upload_id == upload_id,
+            _record_access_condition(BizPackageUpload, user["user_id"]),
+        )).scalar_one_or_none()
+        if not upload:
+            return error_response("上传记录不存在或无权抽取", code=404, http_status_code=404)
+        if upload.status != "parsed" or not upload.local_package_id:
+            return error_response("请先完成答卷上传解析", code=409, http_status_code=409)
+        if upload.assignment_status == "extracting":
+            return error_response("该答卷包正在答案抽取", code=409, http_status_code=409)
+        upload.assignment_status, upload.assignment_error = "extracting", None
+        local_package_id = int(upload.local_package_id)
+        subject_id, exam_id = int(upload.subject_id), int(upload.exam_id)
+        package_name = upload.package_name
+        db.commit()
+
+    package_dir = None
+    try:
+        with get_db() as db:
+            exam = await _get_owned_exam(db, user["user_id"], subject_id, exam_id)
+            package = db.execute(select(BizLocalExamPackage).where(
+                BizLocalExamPackage.local_package_id == local_package_id,
+                BizLocalExamPackage.subject_id == subject_id,
+                BizLocalExamPackage.exam_id == exam_id,
+                _record_access_condition(BizLocalExamPackage, user["user_id"]),
+            )).scalar_one_or_none()
+            if not exam or not package:
+                raise ValueError("已解析的试卷包不存在或无权访问")
+            package_dir = _resolve_local_package_storage_root(package)
+            if not package_dir:
+                raise ValueError("已解析的试卷包文件不存在")
+            parsed_students = package.parsed_students or []
+            paper_code = infer_paper_prefix(package_dir / "input")
+            strategy = resolve_exam_strategy(getattr(exam, "assignment_strategy", None), paper_code=paper_code)
+
+        assignment_result = parse_candidate_assignments(
+            package_dir / "input",
+            package_dir / "parsed" / "candidate-assignment",
+            paper_code=paper_code,
+            strategy=strategy,
+            parsed_students=parsed_students,
+            content_extract_suffix=Path(str(exam.blank_paper_path or "")).suffix.lower() or None,
+        )
+        if not isinstance(assignment_result, dict) or assignment_result.get("status") == "failed":
+            raise ValueError((assignment_result or {}).get("error") or "答案抽取未生成有效结果")
+
+        with get_db() as db:
+            persist_candidate_assignments(
+                db,
+                local_package_id=local_package_id,
+                subject_id=subject_id,
+                exam_id=exam_id,
+                creator_id=int(user["user_id"]),
+                assignment_result=assignment_result,
+            )
+            db.commit()
+            summary = assignment_result.get("summary") or {}
+
+        with get_db() as db:
+            row = db.execute(select(BizPackageUpload).where(BizPackageUpload.upload_id == upload_id)).scalar_one()
+            row.assignment_status, row.assignment_error = "extracted", None
+            db.commit()
+        return success_response({"upload_id": upload_id, "local_package_id": local_package_id, "summary": summary}, message=f"{package_name}答案抽取完成", code=0)
+    except Exception as exc:
+        mcp_logger.exception(f"答卷答案抽取失败: {exc}")
+        with get_db() as db:
+            row = db.execute(select(BizPackageUpload).where(BizPackageUpload.upload_id == upload_id)).scalar_one_or_none()
+            if row:
+                row.assignment_status, row.assignment_error = "failed", str(exc)
+                db.commit()
+        bad = isinstance(exc, (ValueError, RuntimeError, zipfile.BadZipFile))
+        return error_response(f"答案抽取失败: {exc}", code=400 if bad else 500, http_status_code=400 if bad else 500)
 
 
 async def create_package(request: Request):
@@ -5596,7 +7763,6 @@ async def create_package(request: Request):
     form = await request.form()
     package_name = (form.get("package_name") or "").strip()
     package_file = form.get("package_file")
-    blank_paper = form.get("blank_paper")
 
     if not package_name:
         return error_response("试卷包名称不能为空")
@@ -5630,15 +7796,6 @@ async def create_package(request: Request):
                 preview_json = json.loads(_decode_json_bytes(saved_path.read_bytes()))
                 if not _extract_student_entries(preview_json):
                     return error_response("JSON 文件中未找到可解析的考生答题数据")
-
-            blank_paper_path = await _save_exam_file(
-                blank_paper,
-                user["user_id"],
-                subject_id,
-                "blank_paper",
-            )
-            if blank_paper_path:
-                exam.blank_paper_path = blank_paper_path
 
             package = BizExamPackage(
                 exam_id=exam_id,
@@ -5980,9 +8137,28 @@ async def grade_with_mcp(request: Request):
         saved_image_path = str(image_path)
 
     with get_db() as db:
+        _ensure_grading_record_schema()
         service, module = _resolve_grading_service(db, service_uuid)
         if not module:
             return error_response("所选MCP不存在", code=404, http_status_code=400)
+        resolved_versions = _resolve_grading_version_metadata(
+            db,
+            user["user_id"],
+            subject_id_value,
+            exam_id_value,
+            standard_id,
+            question_no,
+        )
+        if resolved_versions:
+            standard_version_no, resolved_question_version_no = resolved_versions
+            if resolved_question_version_no:
+                question_version_no = resolved_question_version_no
+            standard_label = _resolved_standard_label(
+                question_no,
+                standard_version_no,
+                question_version_no,
+                standard_label,
+            )
         # 大题级评分模块（如第四大题项目评分）需要遍历考生提交的文件目录
         grading_package = None
         if subject_id_value and exam_id_value and (local_package_id or package_fingerprint or quick_fingerprint or student_no_hash):
@@ -5999,6 +8175,21 @@ async def grade_with_mcp(request: Request):
         student_answer_folder = _resolve_student_answer_folder(grading_package, student_no)
         # SQL 评分需要沙盒建表语句：优先取评分标准项 mcp_params 配置
         item_mcp_params = _load_standard_item_mcp_params(db, standard_id, question_no, question_version_no)
+        grading_context = build_grading_context(
+            grading_package,
+            student_no,
+            question_no,
+            mcp_params=item_mcp_params,
+            base_dir=settings.MCP_BASE_DIR,
+            question_text=_split_grading_context(question_text)[0],
+            reference_answer=_split_grading_context(question_text)[1],
+            scoring_rubric=_split_grading_context(question_text)[2],
+            max_score=max_score,
+        )
+        grading_context["question_no"] = question_no
+
+    if grading_context is None:
+        grading_context = {"question_no": question_no}
 
     try:
         result = _execute_evaluate_paper(
@@ -6017,6 +8208,8 @@ async def grade_with_mcp(request: Request):
             answer_folder=student_answer_folder,
             setup_sql=_extract_setup_sql(question_text, item_mcp_params),
             adaptation_rules=item_mcp_params.get("adaptation_rules") if isinstance(item_mcp_params, dict) else None,
+            grading_context=grading_context,
+            mcp_params=item_mcp_params,
         )
         # 大题级评分服务返回整题结果：单题评阅只取本小问的得分点
         result = _extract_score_point_for_question(result, question_no, max_score)
@@ -6024,8 +8217,8 @@ async def grade_with_mcp(request: Request):
         mcp_logger.error(f"MCP评分失败: {str(exc)}")
         return error_response(
             f"MCP评分失败: {str(exc)}",
-            code=500,
-            http_status_code=500
+            code=400 if isinstance(exc, ValueError) else 500,
+            http_status_code=400 if isinstance(exc, ValueError) else 500
         )
 
     response_payload = {
@@ -6035,6 +8228,7 @@ async def grade_with_mcp(request: Request):
         "image_name": image_name,
         "question_text": question_text,
         "answer_text": answer_text,
+        "answer_file_names": list(form.getlist("answer_file_names") or []),
         "max_score": max_score,
         "question_no": question_no,
         "question_label": question_label,
@@ -6048,7 +8242,11 @@ async def grade_with_mcp(request: Request):
         "result": result,
     }
 
-    if subject_id_value and exam_id_value and (local_package_id or package_fingerprint or quick_fingerprint or student_no_hash):
+    if (
+        not is_trial and subject_id_value and exam_id_value
+        and (local_package_id or package_fingerprint or quick_fingerprint or student_no_hash)
+        and not (isinstance(result, dict) and result.get("status") in {"error", "manual"})
+    ):
         try:
             with get_db() as db:
                 local_package, save_lookup_message = await _resolve_owned_local_package_for_grading(
@@ -6126,6 +8324,9 @@ async def grade_batch_with_mcp(request: Request):
     local_package = None
 
     def _save_batch_record(**kwargs):
+        # 试阅结果只用于当前前端临时展示，不写入正式评分记录表。
+        if is_trial:
+            return None
         record = _save_local_grading_record(db, apply_student_json=False, **kwargs)
         if record is not None and not record.is_trial:
             pending_student_json_updates.append({
@@ -6144,6 +8345,7 @@ async def grade_batch_with_mcp(request: Request):
     absolute_base_folder = Path(settings.MCP_BASE_DIR) / relative_base_folder
 
     with get_db() as db:
+        _ensure_grading_record_schema()
         for index, target in enumerate(targets):
             if not isinstance(target, dict):
                 results.append(_build_grading_payload_response(
@@ -6180,6 +8382,25 @@ async def grade_batch_with_mcp(request: Request):
             template_id = _to_int_or_none(target.get("template_id"))
             template_name = str(target.get("template_name") or "").strip()
             standard_label = str(target.get("standard_label") or "").strip()
+
+            resolved_versions = _resolve_grading_version_metadata(
+                db,
+                user["user_id"],
+                subject_id_value,
+                exam_id_value,
+                standard_id,
+                question_no,
+            )
+            if resolved_versions:
+                standard_version_no, resolved_question_version_no = resolved_versions
+                if resolved_question_version_no:
+                    question_version_no = resolved_question_version_no
+                standard_label = _resolved_standard_label(
+                    question_no,
+                    standard_version_no,
+                    question_version_no,
+                    standard_label,
+                )
 
             if not service_uuid or not student_no or not question_text:
                 results.append(_build_grading_payload_response(
@@ -6262,7 +8483,7 @@ async def grade_batch_with_mcp(request: Request):
                             has_answer_folder_files = any(True for _ in entries)
                     except OSError:
                         has_answer_folder_files = False
-                if "." in normalized_target_question_no and not answer_text.strip() and not has_uploaded_image and not sub_answer_images and not has_answer_folder_files:
+                if "." in normalized_target_question_no and module.id not in {30, 32, 36, 37} and not answer_text.strip() and not has_uploaded_image and not sub_answer_images and not has_answer_folder_files:
                     result = {
                         "total_score": 0,
                         "max_score": max_score,
@@ -6271,11 +8492,70 @@ async def grade_batch_with_mcp(request: Request):
                     }
                 else:
                     effective_question_text = _append_major_question_return_rule(question_text, sub_questions)
-                    # SQL 评分需要沙盒建表语句：优先取评分标准项 mcp_params 配置
-                    item_mcp_params = _load_standard_item_mcp_params(
-                        db, standard_id, question_no, question_version_no
-                    )
+                    question_standard_items = []
+                    if sub_questions:
+                        for sub_question in sub_questions:
+                            if not isinstance(sub_question, dict):
+                                continue
+                            standard_item = _load_standard_item(
+                                db,
+                                _to_int_or_none(sub_question.get("standard_id")),
+                                sub_question.get("question_no"),
+                                _to_int_or_none(sub_question.get("question_version_no")),
+                            )
+                            if standard_item:
+                                question_standard_items.append((sub_question, standard_item))
+                    if not question_standard_items:
+                        standard_item = _load_standard_item(
+                            db, standard_id, question_no, question_version_no
+                        )
+                        if standard_item:
+                            question_standard_items.append((None, standard_item))
+
+                    # 批量试阅将多个小题合并为一个大题请求。参数仍从每道小题
+                    # 自己绑定的阅卷标准版本读取，不能只按父级大题号查询。
+                    item_mcp_params = {}
+                    reference_parts = []
+                    rubric_parts = []
+                    setup_sql_parts = []
+                    for sub_question, standard_item in question_standard_items:
+                        sub_no = str((sub_question or {}).get("question_no") or standard_item.question_no)
+                        params = standard_item.mcp_params if isinstance(standard_item.mcp_params, dict) else {}
+                        for key, value in params.items():
+                            if value in (None, ""):
+                                continue
+                            if key == "setup_sql":
+                                if str(value).strip() not in setup_sql_parts:
+                                    setup_sql_parts.append(str(value).strip())
+                            else:
+                                item_mcp_params.setdefault(key, value)
+                        reference = str(standard_item.reference_answer or "").strip()
+                        rubric = str(standard_item.grading_criteria or "").strip()
+                        if reference:
+                            reference_parts.append(f"Q{sub_no}: {reference}" if sub_question else reference)
+                        if rubric:
+                            rubric_parts.append(f"Q{sub_no}: {rubric}" if sub_question else rubric)
+                    if setup_sql_parts:
+                        item_mcp_params["setup_sql"] = ";\n".join(setup_sql_parts)
+
+                    question_content, parsed_reference, parsed_rubric = _split_grading_context(effective_question_text)
+                    reference_answer = "\n\n".join(reference_parts) or parsed_reference
+                    scoring_rubric = "\n\n".join(rubric_parts) or parsed_rubric
                     setup_sql = _extract_setup_sql(effective_question_text, item_mcp_params)
+                    grading_context = build_grading_context(
+                        local_package,
+                        student_no,
+                        question_no,
+                        mcp_params=item_mcp_params,
+                        base_dir=settings.MCP_BASE_DIR,
+                        question_text=question_content,
+                        reference_answer=reference_answer,
+                        scoring_rubric=scoring_rubric,
+                        max_score=max_score,
+                    )
+                    grading_context["question_no"] = question_no
+                    grading_context["reference_answer"] = reference_answer
+                    grading_context["scoring_rubric"] = scoring_rubric
                     result = _execute_evaluate_paper(
                         module=module,
                         service=service,
@@ -6292,6 +8572,8 @@ async def grade_batch_with_mcp(request: Request):
                         answer_images=student_answer_images,
                         setup_sql=setup_sql,
                         adaptation_rules=item_mcp_params.get("adaptation_rules") if isinstance(item_mcp_params, dict) else None,
+                        grading_context=grading_context,
+                        mcp_params=item_mcp_params,
                     )
 
                 if sub_questions:
@@ -6315,7 +8597,7 @@ async def grade_batch_with_mcp(request: Request):
                     # 总分和得分点明细，没有按小题的细分。此时不得把大题总分
                     # 复制到每个小题（会导致小题分数相加、总分翻倍），
                     # 只在大题层级保存一条记录，前端按大题分数展示。
-                    if extracted_subs and not any(_has_sub_breakdown(item[1]) for item in extracted_subs):
+                    if (isinstance(result, dict) and result.get("status") in {"error", "manual"}) or (extracted_subs and not any(_has_sub_breakdown(item[1]) for item in extracted_subs)):
                         response_item = _build_grading_payload_response(
                             key=key,
                             question_label=question_label,
@@ -6327,6 +8609,7 @@ async def grade_batch_with_mcp(request: Request):
                             max_score=max_score,
                             result=result,
                         )
+                        response_item["answer_file_names"] = list(target.get("answer_file_names") or [])
                         response_item["question_no"] = question_no
                         response_item["standard_id"] = standard_id
                         response_item["standard_version_no"] = standard_version_no
@@ -6335,7 +8618,7 @@ async def grade_batch_with_mcp(request: Request):
                         response_item["template_name"] = template_name
                         response_item["standard_label"] = standard_label
                         response_item["whole_question_result"] = True
-                        if local_package:
+                        if local_package and not is_trial:
                             try:
                                 record = _save_batch_record(
                                     user_id=user["user_id"],
@@ -6360,6 +8643,27 @@ async def grade_batch_with_mcp(request: Request):
                         for sub_question, sub_result in extracted_subs:
                             sub_question_no = str(sub_question.get("question_no") or "").strip()
                             sub_question_label = str(sub_question.get("question_label") or sub_question_no or question_label).strip()
+                            sub_standard_id = _to_int_or_none(sub_question.get("standard_id")) or standard_id
+                            sub_standard_version_no = _to_int_or_none(sub_question.get("standard_version_no")) or standard_version_no
+                            sub_question_version_no = _to_int_or_none(sub_question.get("question_version_no")) or question_version_no
+                            sub_resolved_versions = _resolve_grading_version_metadata(
+                                db,
+                                user["user_id"],
+                                subject_id_value,
+                                exam_id_value,
+                                sub_standard_id,
+                                sub_question_no,
+                            )
+                            if sub_resolved_versions:
+                                sub_standard_version_no, resolved_sub_question_version_no = sub_resolved_versions
+                                if resolved_sub_question_version_no:
+                                    sub_question_version_no = resolved_sub_question_version_no
+                            sub_standard_label = _resolved_standard_label(
+                                sub_question_no,
+                                sub_standard_version_no,
+                                sub_question_version_no,
+                                str(sub_question.get("standard_label") or standard_label or "").strip(),
+                            )
                             sub_max_score = _normalize_max_score(sub_question.get("max_score"))
                             # 小题分数不得超过该小题满分：评分服务内部评分标准
                             # 与前端评分标准不一致时会返回超分，此处按小题满分截断
@@ -6378,16 +8682,17 @@ async def grade_batch_with_mcp(request: Request):
                                 max_score=sub_max_score,
                                 result=sub_result,
                             )
+                            response_item["answer_file_names"] = list(sub_question.get("answer_file_names") or target.get("answer_file_names") or [])
                             response_item["question_no"] = sub_question_no
-                            response_item["standard_id"] = _to_int_or_none(sub_question.get("standard_id")) or standard_id
-                            response_item["standard_version_no"] = _to_int_or_none(sub_question.get("standard_version_no")) or standard_version_no
-                            response_item["question_version_no"] = _to_int_or_none(sub_question.get("question_version_no")) or question_version_no
+                            response_item["standard_id"] = sub_standard_id
+                            response_item["standard_version_no"] = sub_standard_version_no
+                            response_item["question_version_no"] = sub_question_version_no
                             response_item["template_id"] = _to_int_or_none(sub_question.get("template_id")) or template_id
                             response_item["template_name"] = str(sub_question.get("template_name") or template_name or "").strip()
-                            response_item["standard_label"] = str(sub_question.get("standard_label") or standard_label or "").strip()
+                            response_item["standard_label"] = sub_standard_label
                             response_item["major_question_no"] = question_no
                             response_item["major_result"] = result
-                            if local_package:
+                            if local_package and not is_trial:
                                 try:
                                     record = _save_batch_record(
                                         user_id=user["user_id"],
@@ -6421,6 +8726,7 @@ async def grade_batch_with_mcp(request: Request):
                         # 大题级评分服务返回整题结果：单目标评阅只取本小问的得分点
                         result=_extract_score_point_for_question(result, question_no, max_score),
                     )
+                    response_item["answer_file_names"] = list(target.get("answer_file_names") or [])
                     response_item["question_no"] = question_no
                     response_item["standard_id"] = standard_id
                     response_item["standard_version_no"] = standard_version_no
@@ -6428,7 +8734,7 @@ async def grade_batch_with_mcp(request: Request):
                     response_item["template_id"] = template_id
                     response_item["template_name"] = template_name
                     response_item["standard_label"] = standard_label
-                    if local_package:
+                    if local_package and not is_trial:
                         try:
                             record = _save_batch_record(
                                 user_id=user["user_id"],
@@ -6519,20 +8825,33 @@ async def subject_exams(request: Request):
 
 
 def get_router():
+    # biz_exam.blank_paper_json 为后补列（模型已映射），启动时先补齐，
+    # 避免任何 select(BizExam) 因列缺失直接报 Unknown column。
+    _ensure_exam_blank_paper_column()
+    # 阅卷标准的结构快照列同理（新建标准时从空白卷复制，之后冻结）。
+    _ensure_grading_standard_structure_column()
     return [
+        Route("/subject-assignments", manage_subject_assignments, methods=["GET", "PUT"]),
         Route("/subjects", list_subjects, methods=["GET"]),
         Route("/subjects", create_subject, methods=["POST"]),
         Route("/exams", list_all_exams, methods=["GET"]),
         Route("/grade-with-mcp", grade_with_mcp, methods=["POST"]),
         Route("/grade-batch-with-mcp", grade_batch_with_mcp, methods=["POST"]),
         Route("/packages", list_all_packages, methods=["GET"]),
+        Route("/answer-uploads", answer_uploads, methods=["GET", "POST", "DELETE"]),
+        Route("/answer-uploads/{upload_id}/parse", parse_answer_upload, methods=["POST"]),
+        Route("/answer-uploads/{upload_id}/assignments", extract_answer_upload_assignments, methods=["POST"]),
         Route("/grading-tasks", grading_tasks, methods=["GET", "POST"]),
+        Route("/grading-tasks/{task_id}", grading_tasks, methods=["DELETE", "PUT"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/process", process_local_package, methods=["POST"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages", register_local_package, methods=["POST"]),
+        Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/candidate-assignments", get_candidate_assignments, methods=["GET"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/reference-answers/import", import_local_package_reference_answers, methods=["POST"]),
+        Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/results-data", get_local_package_results_data, methods=["GET"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}", local_package_detail, methods=["GET", "DELETE"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/structure", get_local_package_structure, methods=["GET"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/files", get_local_package_file, methods=["GET"]),
+        Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/open-answer-folder", open_student_answer_folder, methods=["POST"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/grading-records", local_grading_records, methods=["GET", "POST"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/grading-records/round-update", update_local_grading_round, methods=["POST"]),
         Route("/subjects/{subject_id}/exams/{exam_id}/local-packages/{local_package_id}/grading-records/batch-delete", delete_local_grading_records, methods=["POST"]),

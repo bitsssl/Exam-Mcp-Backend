@@ -39,6 +39,47 @@ class BizSubject(Base):
     remark = Column(String(255), nullable=True)
 
 
+class BizSubjectTeacher(Base):
+    """教师可访问科目的分配关系。"""
+
+    __tablename__ = "biz_subject_teacher"
+    __table_args__ = (
+        Index("uq_biz_subject_teacher", "subject_id", "teacher_id", unique=True),
+        Index("idx_biz_subject_teacher_teacher", "teacher_id"),
+        {"extend_existing": True},
+    )
+
+    assignment_id = Column(Integer, primary_key=True, autoincrement=True)
+    subject_id = Column(Integer, ForeignKey("biz_subject.subject_id", ondelete="CASCADE"), nullable=False)
+    teacher_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    created_at = Column(DateTime, nullable=False, default=now_beijing)
+
+
+class BizPackageUpload(Base):
+    """已上传、尚待教师启动解析的答卷包。"""
+
+    __tablename__ = "biz_package_upload"
+    __table_args__ = (
+        Index("idx_biz_package_upload_subject_exam", "subject_id", "exam_id"),
+        Index("idx_biz_package_upload_creator", "creator_id"),
+        {"extend_existing": True},
+    )
+
+    upload_id = Column(Integer, primary_key=True, autoincrement=True)
+    subject_id = Column(Integer, ForeignKey("biz_subject.subject_id"), nullable=False)
+    exam_id = Column(Integer, ForeignKey("biz_exam.id"), nullable=False)
+    creator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    package_name = Column(String(120), nullable=False)
+    storage_path = Column(String(500), nullable=False)
+    status = Column(String(20), nullable=False, default="uploaded")
+    parse_error = Column(Text, nullable=True)
+    local_package_id = Column(Integer, nullable=True)
+    assignment_status = Column(String(20), nullable=False, default="pending")
+    assignment_error = Column(Text, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=now_beijing)
+    updated_at = Column(DateTime, nullable=False, default=now_beijing, onupdate=now_beijing)
+
+
 class BizExam(Base):
     """考试表"""
 
@@ -55,6 +96,8 @@ class BizExam(Base):
     exam_time = Column(DateTime, nullable=True)
     answer_key_path = Column(String(255), nullable=True)
     blank_paper_path = Column(String(255), nullable=True)
+    blank_paper_json = Column(JSON, nullable=True)
+    assignment_strategy = Column(String(50), nullable=False, default="legacy_question_assignment")
     creator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
 
 
@@ -113,6 +156,41 @@ class BizLocalExamPackage(Base):
     answer_key_json = Column(JSON, nullable=True)
     parsed_storage_path = Column(String(500), nullable=True)
     status = Column(String(20), nullable=False, default="active")
+    created_at = Column(DateTime, nullable=False, default=now_beijing)
+    updated_at = Column(DateTime, nullable=False, default=now_beijing, onupdate=now_beijing)
+
+
+class BizCandidateAssignment(Base):
+    """试卷包中单个考生的统一题目归属解析结果。"""
+
+    __tablename__ = "biz_candidate_assignment"
+    __table_args__ = (
+        Index(
+            "uq_biz_candidate_assignment_package_student",
+            "local_package_id",
+            "student_no",
+            unique=True,
+        ),
+        Index("idx_biz_candidate_assignment_package", "local_package_id"),
+        Index("idx_biz_candidate_assignment_exam_student", "exam_id", "student_no"),
+        {"extend_existing": True},
+    )
+
+    assignment_id = Column(Integer, primary_key=True, autoincrement=True)
+    local_package_id = Column(
+        Integer,
+        ForeignKey("biz_local_exam_package.local_package_id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    subject_id = Column(Integer, ForeignKey("biz_subject.subject_id"), nullable=False)
+    exam_id = Column(Integer, ForeignKey("biz_exam.id"), nullable=False)
+    creator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
+    student_no = Column(String(50), nullable=False)
+    paper_code = Column(String(20), nullable=False, default="33A")
+    assignment_source = Column(String(50), nullable=False, default="legacy_question_assignment")
+    assignment_json = Column(JSON, nullable=False)
+    status = Column(String(20), nullable=False, default="success")
+    error_message = Column(Text, nullable=True)
     created_at = Column(DateTime, nullable=False, default=now_beijing)
     updated_at = Column(DateTime, nullable=False, default=now_beijing, onupdate=now_beijing)
 
@@ -185,6 +263,10 @@ class BizExamGradingStandard(Base):
     creator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
     version_no = Column(Integer, nullable=False)
     standard_items = Column(JSON, nullable=False)
+    # 创建本版本标准时从空白试卷模板完整复制的一份试卷结构快照
+    # （形状同 blank_paper_json：{大题:[{标题,小题:[…]}]}）。复制之后
+    # 结构冻结，任何操作都不再修改；阅卷/展示按这份快照合并渲染。
+    paper_structure_json = Column(JSON, nullable=True)
     remark = Column(String(255), nullable=True)
     created_at = Column(DateTime, nullable=False, default=now_beijing)
     updated_at = Column(DateTime, nullable=False, default=now_beijing, onupdate=now_beijing)
@@ -251,7 +333,14 @@ class BizExamGradingTask(Base):
         Index("idx_biz_exam_grading_task_creator", "creator_id"),
         Index("idx_biz_exam_grading_task_package", "local_package_id"),
         Index("idx_biz_exam_grading_task_exam", "subject_id", "exam_id"),
-        Index("uq_biz_exam_grading_task_creator_package", "creator_id", "local_package_id", unique=True),
+        # 同一试卷包可以基于多个阅卷标准建立任务；同一标准仍只能建立一次。
+        Index(
+            "uq_biz_exam_grading_task_creator_package_standard",
+            "creator_id",
+            "local_package_id",
+            "standard_id",
+            unique=True,
+        ),
         {"extend_existing": True},
     )
 
@@ -309,6 +398,9 @@ class BizLocalGradingRecord(Base):
     answer_text = Column(Text, nullable=True)
     image_name = Column(String(255), nullable=True)
     mcp_raw_json = Column(JSON, nullable=True)
+    # 需人工复核标记（平台侧写入时计算）：服务返回 needs_review 非空，
+    # 或没有分数（评分失败）→ 1；人工复核录入的记录 → 0
+    needs_manual = Column(Integer, nullable=False, default=0)
     is_trial = Column(Boolean, nullable=False, default=False)
     round_note = Column(String(255), nullable=True)
     round_starred = Column(Boolean, nullable=False, default=False)

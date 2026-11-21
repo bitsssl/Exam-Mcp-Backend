@@ -411,13 +411,13 @@ def _parse_reference_document(
 
 def _student_id(path: Path, paper: str) -> str:
     stem = path.stem
-    match = re.search(r"(\d{6,}[A-Za-z]\d+)", stem)
+    match = STUDENT_ID_PATTERN.search(stem)
     if not match:
         parent = path.parent
         while parent != parent.parent:
-            match = re.search(r"(\d{6,}[A-Za-z]\d+)", parent.name)
+            match = STUDENT_ID_PATTERN.search(parent.name)
             if match:
-                stem = match.group(1)
+                stem = match.group(0)
                 break
             parent = parent.parent
     if stem.upper().startswith(paper.upper()):
@@ -1003,6 +1003,19 @@ def _call_dashscope_reference_llm(
     model: str,
     timeout: int,
 ) -> dict[str, Any]:
+    return json.loads(_strip_json_fence(
+        _dashscope_chat_content(messages, api_key=api_key, model=model, timeout=timeout)
+    ))
+
+
+def _dashscope_chat_content(
+    messages: list[dict[str, str]],
+    *,
+    api_key: str,
+    model: str,
+    timeout: int,
+) -> str:
+    """调用 DashScope 对话模型并返回原始文本内容（调用方自行解析 JSON）。"""
     import dashscope  # type: ignore
 
     dashscope.api_key = api_key
@@ -1031,7 +1044,406 @@ def _call_dashscope_reference_llm(
             )
     if not content:
         raise RuntimeError("DashScope 未返回可解析内容")
-    return json.loads(_strip_json_fence(content))
+    return content
+
+
+def _loads_json_lenient(text: str) -> Any:
+    """宽容解析大模型返回的 JSON：容忍字符串内换行/制表符与尾逗号。"""
+    value = _strip_json_fence(text)
+    candidates = [value, value.replace(",}", "}").replace(",]", "]")]
+    for candidate in candidates:
+        for kwargs in ({}, {"strict": False}):
+            try:
+                return json.loads(candidate, **kwargs)
+            except (json.JSONDecodeError, ValueError):
+                continue
+    raise RuntimeError("大模型返回内容无法解析为 JSON")
+
+
+def _build_blank_paper_structure_llm_prompt(source_lines: list[str]) -> list[dict[str, str]]:
+    """构造"定位-切分"提示词：逐行编号全文，模型只输出每题覆盖的行号范围。
+
+    让模型转述原文会丢段落、改写、编造（实测连续多轮丢弃整段材料），
+    因此题干由程序按行号范围从原文切片拼装，模型只负责找结构边界。
+    """
+    numbered = "\n".join(f"[{index}] {line}" for index, line in enumerate(source_lines, 1))
+    user_content = f"""
+请把下面的空白试卷（无答案的标准试卷）全文切分成题目结构。全文已按行编号：[N] 表示第 N 行。
+
+输出要求：
+1. 只返回 JSON，不要 Markdown，不要解释。
+2. JSON 顶层格式必须是 {{"大题": [...]}}；每个大题形如 {{"标题": "…", "小题": [...]}}；每个小题形如 {{"编号": "1", "起": 1, "止": 5, "子小题": [{{"编号": "（1）", "起": 6, "止": 7}}]}}。
+3. "起"和"止"是整数行号（含首尾），表示该题目覆盖的行范围。各小题的行范围连续、不重叠、按原文顺序排列，并尽量覆盖全部行。
+4. 题目边界由"作答要求/任务"决定：材料段落、新闻标题、背景资料只是题干素材，绝不能单独成为大题或小题；多个材料共用同一份作答要求或同一个表格任务时，所有材料行与该要求合并为同一个小题；只有存在多份互不相关的作答要求/任务时才拆分为多个小题。
+5. 大题"标题"只能取试卷中明确的大题标题行（如"（一）××""一、××""第X部分"）；材料标题和正文不能作为大题标题，没有明确大题标题时，把小题归入标题为"未分部分"的大题。
+6. 小题编号用原文的题号（如 1、2）；子小题对应（1）（2）等操作步骤或小问的行范围，没有就省略该字段。
+7. 材料正文、要求框、表格（按行列转成文字）等都属于题目范围，并入对应题干。
+8. 全文没有可识别的题目时输出 {{"大题": []}}。
+
+空白试卷全文如下：
+{numbered}
+"""
+    return [
+        {
+            "role": "system",
+            "content": "你是严谨的试卷结构化识别助手，必须返回可被 JSON.parse 解析的 JSON。",
+        },
+        {"role": "user", "content": _clip_text(user_content)},
+    ]
+
+
+def _normalize_blank_paper_structure(
+    value: Any,
+    source_lines: list[str],
+) -> dict[str, Any] | None:
+    """校验模型返回的行号范围结构，并从原文切片拼装题干。
+
+    只接受合法整数行号范围并做钳制，非法范围直接丢弃——拼装结果要么是
+    原文，要么不进入结构，杜绝模型编造的内容混入。
+    """
+
+    def _slice(start: Any, end: Any) -> list[str]:
+        try:
+            start_i, end_i = int(start), int(end)
+        except (TypeError, ValueError):
+            return []
+        start_i = max(1, start_i)
+        end_i = min(len(source_lines), end_i)
+        if start_i > end_i:
+            return []
+        return source_lines[start_i - 1:end_i]
+
+    def _range_text(item: dict) -> str:
+        return "\n".join(_slice(item.get("起"), item.get("止"))).strip()
+
+    if not isinstance(value, dict):
+        return None
+    majors_input = value.get("大题")
+    if not isinstance(majors_input, list):
+        return None
+    majors: list[dict[str, Any]] = []
+    for major in majors_input[:30]:
+        if not isinstance(major, dict):
+            continue
+        title = str(major.get("标题") or "").strip() or "未命名大题"
+        questions: list[dict[str, Any]] = []
+        for question_index, question in enumerate((major.get("小题") or [])[:50], 1):
+            if not isinstance(question, dict):
+                continue
+            sub_questions: list[dict[str, Any]] = []
+            for sub_index, sub in enumerate((question.get("子小题") or [])[:50], 1):
+                if not isinstance(sub, dict):
+                    continue
+                sub_text = _range_text(sub)
+                if not sub_text:
+                    continue
+                sub_item: dict[str, Any] = {}
+                sub_number = str(sub.get("编号") or "").strip() or f"（{sub_index}）"
+                sub_item["编号"] = sub_number
+                sub_item["题干"] = sub_text
+                sub_questions.append(sub_item)
+            stem = _range_text(question)
+            if not stem and not sub_questions:
+                continue
+            item: dict[str, Any] = {}
+            number = str(question.get("编号") or "").strip() or str(question_index)
+            item["编号"] = number
+            if stem:
+                item["题干"] = stem
+            if sub_questions:
+                item["子小题"] = sub_questions
+            questions.append(item)
+        majors.append({"标题": title, "小题": questions})
+    return {"大题": majors}
+
+
+def _xlsx_cell_rows_stdlib(path: Path) -> list[list[str]]:
+    """无 openpyxl 时的 xlsx 单元格行读取（仅标准库 zip+XML）。
+
+    返回 [行][非空单元格文本]；只处理常规单元格：共享字符串（t="s"）、
+    内联字符串（inlineStr）与数值/文本 <v>，合并单元格取左上角值
+    （其余为空，自然跳过）。
+    """
+    archive = zipfile.ZipFile(path)
+
+    def _local_name(tag: str) -> str:
+        return tag.rsplit("}", 1)[-1]
+
+    shared_strings: list[str] = []
+    names = archive.namelist()
+    if "xl/sharedStrings.xml" in names:
+        try:
+            root = ET.fromstring(archive.read("xl/sharedStrings.xml"))
+            for item in root:
+                if _local_name(item.tag) != "si":
+                    continue
+                text = "".join(
+                    (node.text or "")
+                    for node in item.iter()
+                    if _local_name(node.tag) == "t"
+                )
+                shared_strings.append(text)
+        except ET.ParseError:
+            pass
+
+    rows: list[list[str]] = []
+    sheet_names = sorted(
+        name for name in names
+        if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
+    )
+    try:
+        for sheet_name in sheet_names:
+            root = ET.fromstring(archive.read(sheet_name))
+            for row in root.iter():
+                if _local_name(row.tag) != "row":
+                    continue
+                cells: list[str] = []
+                for cell in row:
+                    if _local_name(cell.tag) != "c":
+                        continue
+                    cell_type = cell.get("t") or ""
+                    value = ""
+                    if cell_type == "inlineStr":
+                        value = "".join(
+                            (node.text or "")
+                            for node in cell.iter()
+                            if _local_name(node.tag) == "t"
+                        )
+                    else:
+                        for node in cell.iter():
+                            if _local_name(node.tag) == "v":
+                                raw = node.text or ""
+                                if cell_type == "s" and raw.strip().isdigit():
+                                    index = int(raw.strip())
+                                    value = shared_strings[index] if 0 <= index < len(shared_strings) else ""
+                                else:
+                                    value = raw
+                                break
+                    value = (value or "").strip()
+                    if value:
+                        cells.append(value)
+                if cells:
+                    rows.append(cells)
+    finally:
+        archive.close()
+    return rows
+
+
+def xlsx_cell_rows(path: Path) -> list[list[str]]:
+    """xlsx 全部工作表按行读取：[行][非空单元格文本]，空行跳过。
+
+    openpyxl 优先，缺失时退到标准库实现。供空白卷全文提取与
+    11A 答案内容抽取共用。
+    """
+    try:
+        import openpyxl  # type: ignore
+    except ImportError:
+        return _xlsx_cell_rows_stdlib(path)
+
+    workbook = openpyxl.load_workbook(str(path), data_only=True, read_only=True)
+    rows: list[list[str]] = []
+    try:
+        for worksheet in workbook.worksheets:
+            for row in worksheet.iter_rows(values_only=True):
+                cells = [
+                    str(value).strip()
+                    for value in row
+                    if value is not None and str(value).strip()
+                ]
+                if cells:
+                    rows.append(cells)
+    finally:
+        workbook.close()
+    return rows
+
+
+def _parse_student_xlsx_document(path: Path, student_id: str) -> dict[str, Any]:
+    """解析学生 Excel 答卷：表格行文本作为题目内容（表格作答卷，如 11 系）。
+
+    题目/作答形状与 Word 解析的考生记录一致（大题 + 小题），供合并、
+    评分与展示链路共用。
+    """
+    rows = xlsx_cell_rows(path)
+    text = "\n".join(" | ".join(row) for row in rows)
+    stem = path.stem
+    return {
+        "id": student_id,
+        "total_score": 0,
+        "result": [{
+            "question": stem,
+            "answer": "",
+            "sub_question": [{
+                "question": stem,
+                "answer": text,
+                "sub_question": [],
+                "images": [],
+                "answer_files": {},
+            }],
+            "images": [],
+            "answer_files": {},
+        }],
+        "is_blank": False,
+    }
+
+
+def _extract_xlsx_source_lines(path: Path) -> list[str]:
+    """按行提取 Excel 空白卷全部可见文本，供大模型兜底解析使用。
+
+    行内非空单元格以" | "拼接成一条文本行（与 docx 表格行的提取形态同构）。
+    """
+    return [" | ".join(row) for row in xlsx_cell_rows(path)]
+
+
+def extract_document_source_lines(path: Path) -> list[str]:
+    """按文档顺序提取 docx/Excel 全部可见文本，供大模型兜底解析使用。
+
+    与规则解析不同，这里不依赖 大题/小题 识别：段落（含文本框）逐段提取，
+    表格按行列拼成"单元格 | 单元格"文本，跳过 mc:Fallback 里 .doc 转换
+    产生的重复内容。目标是让大模型看到完整卷面，而不是只看到规则解析
+    能挂到题目上的残篇。Excel（.xlsx/.xlsm）走 _extract_xlsx_source_lines。
+    """
+    if path.suffix.lower() in {".xlsx", ".xlsm"}:
+        return _extract_xlsx_source_lines(path)
+    docx_path, temporary = _convert_doc_to_docx(path)
+    lines: list[str] = []
+    archive = None
+    try:
+        archive = zipfile.ZipFile(docx_path)
+        document = ET.fromstring(archive.read("word/document.xml"))
+        parents = {child: parent for parent in document.iter() for child in parent}
+
+        def in_fallback(node) -> bool:
+            while node in parents:
+                node = parents[node]
+                if node.tag == MC + "Fallback":
+                    return True
+            return False
+
+        body = document.find(W + "body")
+        if body is None:
+            return lines
+        for element in body:
+            tag = element.tag.split("}")[-1]
+            if tag == "tbl":
+                # 表格按行输出（每行一条），保证题干里的表格内容能按行换行展示
+                for row in element.iter(W + "tr"):
+                    cells = []
+                    for cell in row.iter(W + "tc"):
+                        cell_text = "".join(
+                            node.text or ""
+                            for node in cell.iter(W + "t")
+                            if not in_fallback(node)
+                        ).strip()
+                        if cell_text:
+                            cells.append(cell_text)
+                    if cells:
+                        lines.append(" | ".join(cells))
+            elif tag == "p":
+                text = "".join(
+                    node.text or ""
+                    for node in element.iter(W + "t")
+                    if not in_fallback(node)
+                ).strip()
+                if text:
+                    lines.append(text)
+        return lines
+    finally:
+        if archive is not None:
+            archive.close()
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def parse_blank_paper_structure_with_llm(
+    source_lines: list[str],
+    *,
+    llm_options: dict[str, Any],
+) -> dict[str, Any] | None:
+    """用大模型切分空白试卷结构（输出行号范围），从原文拼装题目骨架。
+
+    未识别出任何小题时返回 None。
+    """
+    provider = str(llm_options.get("provider") or "dashscope").lower()
+    api_key = str(llm_options.get("api_key") or "").strip()
+    model = str(llm_options.get("model") or "qwen-plus").strip()
+    timeout = int(llm_options.get("timeout") or 120)
+    if not api_key:
+        raise RuntimeError("未配置空白试卷结构解析模型 API Key")
+    if provider not in {"dashscope", "aliyun", "bailian"}:
+        raise RuntimeError(f"暂不支持的大模型提供方: {provider}")
+
+    messages = _build_blank_paper_structure_llm_prompt(source_lines)
+
+    def _extract(chat_messages) -> dict[str, Any]:
+        content = _dashscope_chat_content(
+            chat_messages,
+            api_key=api_key,
+            model=model,
+            timeout=timeout,
+        )
+        return _loads_json_lenient(content)
+
+    # 大模型偶发返回带真实换行/尾逗号的非法 JSON，宽松解析失败时
+    # 带着原答案请求重发一次合法 JSON。
+    try:
+        data = _extract(messages)
+    except RuntimeError as exc:
+        if "无法解析" not in str(exc):
+            raise
+        retry_messages = [
+            *messages,
+            {"role": "assistant", "content": "（上一次输出）"},
+            {
+                "role": "user",
+                "content": "上面的输出不是合法 JSON。请重新输出，只输出一个合法 JSON 对象，"
+                           "不要尾逗号，不要任何解释。",
+            },
+        ]
+        data = _extract(retry_messages)
+
+    normalized = _normalize_blank_paper_structure(data, source_lines)
+    if not normalized or not any(
+        major.get("小题")
+        for major in normalized.get("大题", [])
+        if isinstance(major, dict)
+    ):
+        return None
+
+    # 覆盖率守卫：模型只标出零星行（<一半原文）说明结构不可信，按失败处理
+    covered: set[int] = set()
+    for major in (data.get("大题") or []) if isinstance(data, dict) else []:
+        if not isinstance(major, dict):
+            continue
+        for question in major.get("小题") or []:
+            if not isinstance(question, dict):
+                continue
+            for item in [question, *(question.get("子小题") or [])]:
+                if not isinstance(item, dict):
+                    continue
+                try:
+                    start_i, end_i = int(item.get("起")), int(item.get("止"))
+                except (TypeError, ValueError):
+                    continue
+                covered.update(range(max(1, start_i), min(len(source_lines), end_i) + 1))
+    if source_lines and len(covered) < max(1, len(source_lines) // 2):
+        return None
+
+    # 补全兜底：模型漏标的行（常见为要求框/表格行）按顺序并入最后一个
+    # 小题，保证原文零丢失——漏掉作答任务会让题目变得无法评分。
+    uncovered = [line for index, line in enumerate(source_lines, 1) if index not in covered]
+    if uncovered:
+        target_major = normalized["大题"][-1] if normalized.get("大题") else None
+        if target_major is not None and target_major.get("小题"):
+            last_question = target_major["小题"][-1]
+            last_question["题干"] = (
+                (last_question.get("题干") or "") + "\n" + "\n".join(uncovered)
+            ).strip()
+        elif target_major is not None:
+            target_major["小题"].append({
+                "编号": str(len(target_major["小题"]) + 1),
+                "题干": "\n".join(uncovered),
+            })
+    return normalized
 
 
 def _parse_reference_answers_with_llm(
@@ -1829,6 +2241,81 @@ def _repair_student_structures_with_llm(
     return stats
 
 
+def _tag_table_answer_fields(student: dict[str, Any], document: Path, paper: str) -> None:
+    """11 系表格作答卷：给解析出的题目打上本文档的抽取字段标记
+    （part["_doc_fields"]），供后续按文档与标准条目对位排序/过滤使用。"""
+    if not str(paper or "").strip().upper().startswith("11"):
+        return
+    try:
+        from app.services.content_mcp_11a import _extract_fields_from_document as _extract_11_fields
+
+        doc_fields = _extract_11_fields(document)
+    except Exception as exc:
+        logger.warning(f"11 系答卷字段抽取失败: {exc}")
+        return
+    for part in student.get("result") or []:
+        if isinstance(part, dict):
+            part["_doc_fields"] = doc_fields
+            part["_doc_source"] = document.as_posix()
+
+
+def _align_table_answer_topics(students: list[dict[str, Any]], standard_items: list[dict[str, Any]]) -> None:
+    """11 系表格作答卷对位：考生每份答卷文档一道题。
+
+    按文档抽取字段（有非空值才算真实作答，未填写的模板文档不生成题目），
+    再按文档字段标签与标准条目题干要求标签的重合度，把题目对位到标准
+    条目（未匹配到条目的文档丢弃——非本场考试的作答）。对位后考生结果
+    的题目顺序 = 标准条目顺序，题号随之对齐。
+    """
+    for student in students:
+        result = [part for part in student.get("result") or [] if isinstance(part, dict)]
+        candidates: list[tuple[int, int, int]] = []
+        for part_index, part in enumerate(result):
+            doc_fields = part.get("_doc_fields") if isinstance(part.get("_doc_fields"), dict) else {}
+            values = [str(v) for v in doc_fields.values() if str(v or "").strip()]
+            labels = [str(k) for k in doc_fields.keys() if str(k or "").strip()]
+            if not values or not labels:
+                continue  # 未填写的模板文档：不生成题目
+            scored_items = []
+            for item_index, item in enumerate(standard_items):
+                stem = str(item.get("question_text") or "")
+                hit = sum(1 for label in labels if label and label in stem)
+                scored_items.append((hit * 100 + len(labels), item_index))
+            best_item_index = max(scored_items, key=lambda pair: pair[0])[1]
+            best_score = max(pair[0] for pair in scored_items)
+            candidates.append((best_item_index, best_score, part_index))
+        assigned_items: dict[int, int] = {}
+        used_parts: set[int] = set()
+        for item_index, score, part_index in sorted(candidates, key=lambda pair: (-pair[1], pair[0])):
+            if item_index in assigned_items or part_index in used_parts:
+                continue
+            assigned_items[item_index] = part_index
+            used_parts.add(part_index)
+        # 未对位的标准条目（考生缺交该题答卷文档）补占位空题：结果位置与
+        # 标准条目一一对应，题号不会因缺题而前移错位（否则缺第一题的考生
+        # 的第二题作答会被当成第一题）。
+        ordered_parts = []
+        for item_index in range(len(standard_items)):
+            part_index = assigned_items.get(item_index)
+            if part_index is not None:
+                ordered_parts.append(result[part_index])
+            else:
+                stem = str((standard_items[item_index] or {}).get("question_text") or "").strip()
+                ordered_parts.append({"question": stem, "sub_question": [{"answer": "", "images": []}]})
+        student["result"] = ordered_parts
+        # 记录每道题（标准条目序）对应的答卷文档名：答案抽取的内容抽取按题
+        # 挂靠时使用（11 系 Word/Excel 双文档文本卷，每份文档一道题）。
+        # 文档名取 _doc_source 的basename——抽取服务的 documents 也按同一
+        # 考生目录组织，basename 在考生内唯一，可跨解析/抽取两次目录对上。
+        question_documents = {
+            str(item_index + 1): Path(str(result[assigned_items[item_index]].get("_doc_source") or "")).name
+            for item_index in sorted(assigned_items)
+            if result[assigned_items[item_index]].get("_doc_source")
+        }
+        if question_documents:
+            student["question_documents"] = question_documents
+
+
 def process_package_documents(
     student_documents: list[Path],
     existing_json: Path | None,
@@ -1839,12 +2326,18 @@ def process_package_documents(
     folder_paths: list[str] | None = None,
     llm_options: dict[str, Any] | None = None,
     blank_paper_document: dict[str, Any] | None = None,
+    standard_items_for_alignment: list[dict[str, Any]] | None = None,
+    structure_from_standard: bool = False,
 ) -> dict[str, Any]:
     """批量转换学生文档，并整理已有 JSON/图片为统一结果。
 
     blank_paper_document 为空白卷骨架（paper_structure_builder.parse_blank_paper
     的产出）：无作答考生的题目结构优先取空白卷（比复制另一考生的解析结果
     更权威）；未提供时维持原行为（考生模板兜底）。
+
+    structure_from_standard：传入的骨架来自阅卷标准结构快照（含教师新增题）。
+    11 系对位模式考生的题目带作答文本，快照题数多于对位结果时不能整卷替换，
+    否则作答文本会被骨架清空，因此对位考生跳过骨架替换。
     """
     output_dir.mkdir(parents=True, exist_ok=True)
     media_root = output_dir / "media"
@@ -1878,6 +2371,21 @@ def process_package_documents(
         if student_documents:
             for document in sorted(student_documents, key=lambda item: item.name.lower()):
                 student_id = _student_id(document, paper)
+                if document.suffix.lower() in {".xlsx", ".xlsm"}:
+                    # 11 系等表格作答卷：Excel 答卷逐份解析为题目（表格行
+                    # 文本作为作答内容），与 Word 答卷题目并列参与合并与评分。
+                    try:
+                        student = _parse_student_xlsx_document(document, student_id)
+                    except Exception as exc:
+                        logger.warning(
+                            f"跳过解析失败的学生 Excel 文档“{document}”：{exc}"
+                        )
+                        continue
+                    if str(paper or "").strip().upper().startswith("11"):
+                        _tag_table_answer_fields(student, document, paper)
+                    students.append(student)
+                    student_source_dirs[student_id] = document.parent
+                    continue
                 try:
                     student, images = _parse_student_document(
                         document,
@@ -1890,6 +2398,7 @@ def process_package_documents(
                         f"跳过解析失败的学生文档“{document}”：{exc}"
                     )
                     continue
+                _tag_table_answer_fields(student, document, paper)
                 students.append(student)
                 student_source_dirs[student_id] = document.parent
                 generated_images.extend(images)
@@ -1952,7 +2461,16 @@ def process_package_documents(
     students = merged_students
     # 多数票大题数之外的多余部分裁掉：代码文档/重复文档被误切成
     # "大题customers"等，会产生试卷结构之外的 5.x/8.x 题号
-    if students:
+    # 11 系表格作答卷：考生每份答卷文档一道题，按文档抽取字段与标准条目
+    # 题干要求标签的重合度对位到标准条目（未填写模板、非本场考试的作答
+    # 文档丢弃），并跳过多数票裁剪与题号识别修复（对位本身就是结构整理）。
+    is_table_answer_paper = (
+        str(paper or "").strip().upper().startswith("11")
+        and bool(standard_items_for_alignment)
+    )
+    deterministic_repair_stats: dict[str, Any] = {}
+    llm_repair_stats: dict[str, Any] = {}
+    if not is_table_answer_paper and students:
         major_count_votes: dict[int, int] = {}
         for student in students:
             count = len(student.get("result") or [])
@@ -1964,27 +2482,33 @@ def process_package_documents(
                 student["result"] = result[:majority_majors]
     # 全体考生多数票对齐“大题 -> 小题”结构，纠正考生作答里的编号行
     # 被误认成小题的问题（需在合并重复考生之后、生成空白卷之前）。
-    canonical_stems_by_part = _align_students_to_common_structure(students)
-    # 先按权威题干做确定性重划分（题干前缀匹配），解决“题干与作答同段”等错位；
-    # 确定性方法无法对齐的大题再交给大模型修复。
-    deterministic_repair_stats = _repair_student_structures_deterministic(
-        students,
-        canonical_stems_by_part,
-    )
-    if deterministic_repair_stats.get("repaired_parts"):
-        logger.info(
-            f"权威题干确定性结构修复完成: {deterministic_repair_stats['repaired_parts']} 处"
+    # 11 系表格作答卷走 _align_table_answer_topics 对位，跳过这些修复。
+    if not is_table_answer_paper:
+        canonical_stems_by_part = _align_students_to_common_structure(students)
+        # 先按权威题干做确定性重划分（题干前缀匹配），解决“题干与作答同段”等错位；
+        # 确定性方法无法对齐的大题再交给大模型修复。
+        deterministic_repair_stats = _repair_student_structures_deterministic(
+            students,
+            canonical_stems_by_part,
         )
-    # 多数票无法处理“题干与作答在同一段落”等错位，交给大模型按权威结构修复。
-    llm_repair_stats = _repair_student_structures_with_llm(
-        students,
-        canonical_stems_by_part,
-        llm_options,
-    )
+        if deterministic_repair_stats.get("repaired_parts"):
+            logger.info(
+                f"权威题干确定性结构修复完成: {deterministic_repair_stats['repaired_parts']} 处"
+            )
+        # 多数票无法处理“题干与作答在同一段落”等错位，交给大模型按权威结构修复。
+        llm_repair_stats = _repair_student_structures_with_llm(
+            students,
+            canonical_stems_by_part,
+            llm_options,
+        )
+    else:
+        _align_table_answer_topics(students, standard_items_for_alignment)
     for student in students:
         for part in student.get("result") or []:
             if isinstance(part, dict):
                 part.pop("_blocks", None)
+                part.pop("_doc_fields", None)
+                part.pop("_doc_source", None)
 
     # 有空白卷时：作答文档解析不出题号结构（题数远少于空白卷骨架）的考生，
     # 统一用空白卷骨架作为其试卷结构——工程类考试考生常只提交无题号的
@@ -2001,6 +2525,10 @@ def process_package_documents(
             for student in students:
                 if student.get("is_blank"):
                     continue  # 空白考生由下方模板逻辑统一处理
+                if structure_from_standard and is_table_answer_paper:
+                    # 11 系对位考生的题目带作答文本（每份答卷文档对位一条标准
+                    # 条目）；快照题数多于对位结果时整卷替换会清空作答文本。
+                    continue
                 result = student.get("result") or []
                 question_count = sum(
                     len(part.get("sub_question") or [])
@@ -2018,8 +2546,8 @@ def process_package_documents(
                 student["result"] = deepcopy(skeleton)
 
     known_student_ids = set(students_by_id)
-    # 无作答考生的题目骨架：优先空白卷（每个考生自己的"试卷"），
-    # 无空白卷时回退到首个有作答考生的解析结果（原行为）
+    # 无作答考生的题目骨架只允许来自教师配置的空白卷；不能使用
+    # 其他考生的作答结构反推试卷，避免考生改动文件污染题目结构。
     template_student = None
     template_from_blank_paper = False
     if isinstance(blank_paper_document, dict) and blank_paper_document:
@@ -2030,15 +2558,9 @@ def process_package_documents(
             template_student = {"id": "", "result": blank_template}
             # 空白卷骨架里的图片是题目参考图，空白考生生成时保留（不清空）
             template_from_blank_paper = True
-    if template_student is None:
-        template_student = next(
-            (
-                student for student in students
-                if isinstance(student, dict) and isinstance(student.get("result"), list) and student.get("result")
-            ),
-            None,
-        )
     for folder_path in _normalized_folder_paths(folder_paths):
+        if template_student is None:
+            break
         student_id = _student_id_from_folder_path(folder_path, paper)
         if not student_id or student_id in known_student_ids:
             continue
@@ -2104,8 +2626,13 @@ def process_reference_document(
     image_prefix: str = "answer",
     llm_options: dict[str, Any] | None = None,
     expected_questions: list[dict[str, Any]] | None = None,
+    source_lines: list[str] | None = None,
 ) -> dict[str, Any]:
-    source_lines: list[str] = []
+    source_lines = source_lines if source_lines is not None else []
+    # 输出目录不能假定已存在：无图片的空白卷不会触发 image_dir 的
+    # parents mkdir，直接写 blank-paper.json 会 FileNotFoundError。
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
     parsed = _parse_reference_document(
         path,
         output_dir / image_dir_name,

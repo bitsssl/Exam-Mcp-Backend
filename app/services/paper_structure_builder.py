@@ -13,11 +13,20 @@
 本模块只读输入文档、产出结构数据，不改写任何已有解析产物；
 由 docs/parsing_schemas/verify_paper_structure.py 用真实答案卷验证。
 """
+import json
+import logging
 import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-from app.services.teacher_scoring_document_parser import process_reference_document
+from app.core.config import settings
+from app.services.teacher_scoring_document_parser import (
+    extract_document_source_lines,
+    parse_blank_paper_structure_with_llm,
+    process_reference_document,
+)
+
+logger = logging.getLogger("mcp")
 
 # ==================== 满分提取 ====================
 
@@ -90,16 +99,130 @@ def enrich_reference_answers_with_max_score(reference_answers: List[dict]) -> in
 
 # ==================== 空白卷解析与考生骨架 ====================
 
-def parse_blank_paper(path, output_dir) -> Dict[str, Any]:
-    """解析空白卷文档，产出题目骨架（规则模式，不启用 LLM）。
+# 小题编号前缀：（1）/ (1) / 1. / 1、 / 一、 / 1) 等原文题号写法
+_QUESTION_NO_PREFIX = re.compile(
+    r"^\s*[(（]\s*(?:\d{1,3}|[一二三四五六七八九十]{1,3})\s*[)）]"
+    r"|^\s*(?:\d{1,3}|[一二三四五六七八九十]{1,3})\s*[.、．]"
+    r"|^\s*\d{1,3}\s*[)）]"
+)
 
-    复用答案卷解析器：空白卷与答案卷是同一套文档结构，只是没有
-    参考答案/评分情况栏，规则解析天然兼容（对应字段为空）。
+
+def _merge_unnumbered_fallback_structure(document: Dict[str, Any]) -> None:
+    """收敛兜底结构：没有原文依据的拆分合并为一道题。
+
+    兜底只发生在规则解析完全认不出结构的卷面（无大题标题、无题号）。
+    模型此时按材料数量拆出的多个"未分部分"大题、多个无编号小题都没有
+    原文题号支撑，统一合并，保证这类综合任务卷面按一道题展示；内容
+    由定位-切分保证不丢失。小题题干带明确题号时保留模型拆分。
+    """
+    majors = [m for m in (document or {}).get("大题") or [] if isinstance(m, dict)]
+    untyped = [m for m in majors if str(m.get("标题") or "").strip() == "未分部分"]
+    if len(untyped) > 1 and len(untyped) == len(majors):
+        merged = untyped[0]
+        for major in untyped[1:]:
+            merged.setdefault("小题", []).extend(major.get("小题") or [])
+        document["大题"] = [merged]
+        majors = [merged]
+    for major in majors:
+        questions = [q for q in (major.get("小题") or []) if isinstance(q, dict)]
+        if len(questions) <= 1:
+            continue
+        if any(_QUESTION_NO_PREFIX.match(str(q.get("题干") or "").strip()) for q in questions):
+            continue
+        first = questions[0]
+        for question in questions[1:]:
+            stem = str(question.get("题干") or "").strip()
+            if stem:
+                first["题干"] = (str(first.get("题干") or "").strip() + "\n" + stem).strip()
+            first.setdefault("子小题", []).extend(question.get("子小题") or [])
+        major["小题"] = [first]
+
+
+def _rule_structure_is_empty(document: Any) -> bool:
+    """规则解析是否没有识别出任何小题（大题缺失或全空都算空）。"""
+    if not isinstance(document, dict):
+        return True
+    majors = document.get("大题")
+    if not isinstance(majors, list) or not majors:
+        return True
+    return not any(
+        isinstance(major, dict) and (major.get("小题") or [])
+        for major in majors
+    )
+
+
+def _blank_paper_llm_options() -> Dict[str, Any]:
+    return {
+        "enabled": bool(
+            settings.REFERENCE_PARSER_LLM_ENABLED
+            and str(settings.REFERENCE_PARSER_LLM_API_KEY or "").strip()
+        ),
+        "provider": settings.REFERENCE_PARSER_LLM_PROVIDER,
+        "model": settings.REFERENCE_PARSER_LLM_MODEL,
+        "api_key": settings.REFERENCE_PARSER_LLM_API_KEY,
+        "timeout": settings.REFERENCE_PARSER_LLM_TIMEOUT,
+    }
+
+
+def _apply_blank_paper_llm_fallback(result: Dict[str, Any], source_lines: List[str], path) -> None:
+    """规则解析为空时用大模型兜底切分结构；失败只记 warning，不抛异常。
+
+    LLM 输入优先用 extract_document_source_lines 的全文提取（含表格、
+    文本框），规则解析的 source_lines 只作提取失败时的退路——复杂卷面
+    （材料+要求+表格）的关键内容往往挂不到规则题目结构上。
+    """
+    if not _rule_structure_is_empty(result.get("blank_paper_json")):
+        return
+    warnings = result.setdefault("warnings", [])
+    options = _blank_paper_llm_options()
+    if not options["enabled"]:
+        warnings.append("规则解析未识别出题目，大模型兜底未启用")
+        return
+    try:
+        raw_lines = extract_document_source_lines(path)
+    except Exception as exc:
+        logger.warning(f"空白卷全文提取失败，退回规则解析文本: {exc}")
+        raw_lines = []
+    lines = raw_lines if raw_lines else source_lines
+    try:
+        document = parse_blank_paper_structure_with_llm(
+            lines,
+            llm_options=options,
+        )
+    except Exception as exc:
+        logger.warning(f"空白卷大模型兜底解析失败: {exc}")
+        warnings.append(f"规则解析未识别出题目，大模型兜底失败: {exc}")
+        return
+    if not document:
+        warnings.append("规则解析与大模型兜底均未识别出题目")
+        return
+    _merge_unnumbered_fallback_structure(document)
+    result["blank_paper_json"] = document
+    result["parser_mode"] = "llm_fallback"
+    warnings.append("规则解析未识别出题目，已使用大模型兜底提取结构")
+
+
+def parse_blank_paper(path, output_dir) -> Dict[str, Any]:
+    """解析空白卷文档，产出题目骨架。
+
+    优先规则模式（不启用 LLM）；规则未识别出任何小题时，用大模型从
+    试卷全文兜底提取题目结构，输出同一份 blank_paper_json schema，
+    供 blank_paper_to_student_template 与前端结构页共用。
+
+    Excel（.xlsx/.xlsm）空白卷：规则解析器只认 docx，这里直接提取
+    单元格文本行走同一套大模型兜底；兜底不可用时按"未分部分 + 整卷
+    单小题"确定性兜底（与 11A-word 版解析出的形态一致）。
 
     图片保存到 output_dir/media/blank_paper/（与考生 media 目录平级），
     并产出与考生图片清单同格式的 images 列表——只有进入包的
     parsed_image_manifest，前端图片解析器才能显示这些参考图片。
     """
+    path = Path(path)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() in {".xlsx", ".xlsm"}:
+        return _parse_blank_paper_excel(path, output_dir)
+    source_lines: List[str] = []
     result = process_reference_document(
         path,
         output_dir,
@@ -107,10 +230,23 @@ def parse_blank_paper(path, output_dir) -> Dict[str, Any]:
         image_dir_name="media/blank_paper",
         image_prefix="blank",
         llm_options=None,
+        source_lines=source_lines,
     )
     result["blank_paper_json"] = result.pop("document")
     result.pop("reference_answers", None)
     result["parser_mode"] = "rule"
+    result.setdefault("warnings", [])
+    _apply_blank_paper_llm_fallback(result, source_lines, path)
+    if result.get("parser_mode") == "llm_fallback":
+        # blank-paper.json 里落盘的是规则结果，兜底替换后必须回写，
+        # 否则本地包导入（parsed/blank-paper.json 回读）会拿回空结构。
+        try:
+            Path(result["json_path"]).write_text(
+                json.dumps(result["blank_paper_json"], ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            logger.warning(f"回写空白卷兜底结构失败: {exc}")
     # 汇总参考图片为标准图片清单条目（与 _parse_student_document 的 images 同构）
     image_dir = Path(output_dir) / "media" / "blank_paper"
     images: List[dict] = []
@@ -129,15 +265,45 @@ def parse_blank_paper(path, output_dir) -> Dict[str, Any]:
     return result
 
 
-def _is_background_material(stem: str) -> bool:
-    """识别“背景资料”类非作答小题：只是题干材料，不参与评分。
+def _parse_blank_paper_excel(path: Path, output_dir: Path) -> Dict[str, Any]:
+    """解析 Excel 空白卷：提取单元格文本行 → 大模型兜底 → 统一 schema。
 
-    空白卷里这类小题标题为“背景资料”/“背景材料”（可带序号），
-    没有作答要求；若当作正常小题会生成多余的评阅目标。
+    产出与 docx 路径相同的 blank_paper_json / warnings / images 结构。
+    大模型兜底不可用或失败时，整卷按一道"未分部分"大题的一个小题承载
+    全部文本行（与 11A-word 空白卷解析出的形态一致），不返回空结构。
     """
-    title = str(stem or "").strip().split("\n", 1)[0]
-    title = re.sub(r"^[\d一二三四五六七八九十]+[.、．]\s*", "", title)
-    return title.startswith("背景资料") or title.startswith("背景材料")
+    result: Dict[str, Any] = {
+        "json_path": str(output_dir / "blank-paper.json"),
+        "blank_paper_json": {"文档": path.stem, "大题": []},
+        "parser_mode": "rule",
+        "warnings": [],
+    }
+    try:
+        source_lines = extract_document_source_lines(path)
+    except Exception as exc:
+        source_lines = []
+        result["warnings"].append(f"Excel 空白卷全文提取失败: {exc}")
+        logger.warning(f"Excel 空白卷全文提取失败: {exc}")
+    _apply_blank_paper_llm_fallback(result, source_lines, path)
+    if result.get("parser_mode") != "llm_fallback" and _rule_structure_is_empty(result.get("blank_paper_json")):
+        if source_lines:
+            result["blank_paper_json"] = {
+                "文档": path.stem,
+                "大题": [{
+                    "标题": "未分部分",
+                    "小题": [{"编号": "1", "题干": "\n".join(source_lines).strip()}],
+                }],
+            }
+        result["warnings"].append("Excel 空白卷未启用大模型兜底，已按整卷单题处理")
+    try:
+        Path(result["json_path"]).write_text(
+            json.dumps(result["blank_paper_json"], ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError as exc:
+        logger.warning(f"回写 Excel 空白卷结构失败: {exc}")
+    result["images"] = []
+    return result
 
 
 def blank_paper_to_student_template(blank_document: Dict[str, Any]) -> List[dict]:
@@ -190,8 +356,6 @@ def blank_paper_to_student_template(blank_document: Dict[str, Any]) -> List[dict
                 "score": 0,
                 "comment": "",
                 "sub_question": [],
-                # 背景资料只是题干材料，不是作答小题，前端据此排除评阅目标
-                "is_background": _is_background_material(stem),
             })
         template.append({
             "question": title,

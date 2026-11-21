@@ -285,6 +285,62 @@ def init_demo_modules():
         mcp_logger.error(f"初始化演示模块失败: {str(e)}")
 
 
+def init_exam_folder_parser_module():
+    """登记试卷文件夹解析工具到 MCP 广场模块表。
+
+    解析核心和 MCP 边界分别维护；这里仅首次登记模块，
+    不把它接入教师评分流程，也不自动发布运行中的 MCP 服务。
+    """
+    from pathlib import Path
+
+    module_name = "exam_folder_parser"
+    source_path = Path(__file__).resolve().parents[2] / "services" / "parser_mcp_marketplace.py"
+    try:
+        source_code = source_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        mcp_logger.error(f"读取试卷文件夹解析 MCP 模块失败: {exc}")
+        return
+
+    try:
+        with get_db() as db:
+            module = db.execute(
+                select(McpModule).where(McpModule.name == module_name)
+            ).scalar_one_or_none()
+            category = db.execute(
+                select(McpGroup).where(McpGroup.name == "数据处理工具")
+            ).scalar_one_or_none()
+
+            if module is None:
+                module = McpModule(
+                    name=module_name,
+                    description="按考生文件夹解析试卷文件，识别题目归属并生成异常解析报告",
+                    module_path="app.services.parser_mcp_marketplace",
+                    author="Exam MCP",
+                    version="1.0.0",
+                    tags="试卷解析,考生文件,解析报告",
+                    icon="DocumentChecked",
+                    is_hosted=False,
+                    repository_url="",
+                    category_id=category.id if category else None,
+                    code=source_code,
+                    config_schema="{}",
+                    markdown_docs=(
+                        "# 试卷文件夹解析\n\n"
+                        "传入考生文件夹根目录，返回文件分类、考生汇总、异常明细和 CSV 报告。"
+                    ),
+                    user_id=None,
+                    is_public=True,
+                )
+                db.add(module)
+                db.commit()
+                mcp_logger.info("已将试卷文件夹解析 MCP 模块加入广场")
+                return
+
+            mcp_logger.info("试卷文件夹解析 MCP 模块已存在，跳过登记")
+    except Exception as exc:
+        mcp_logger.error(f"登记试卷文件夹解析 MCP 模块失败: {exc}")
+
+
 def init_admin_users():
     """初始化管理员用户数据"""
     # 创建初始管理员用户
