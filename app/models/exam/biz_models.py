@@ -97,6 +97,9 @@ class BizExam(Base):
     answer_key_path = Column(String(255), nullable=True)
     blank_paper_path = Column(String(255), nullable=True)
     blank_paper_json = Column(JSON, nullable=True)
+    # 考试素材文件夹（相对 MCP_BASE_DIR 的目录路径，考试管理随表单上传）：
+    # 评分服务用它做"考生工程是否导入了指定素材"的证据比对
+    material_path = Column(String(255), nullable=True)
     assignment_strategy = Column(String(50), nullable=False, default="legacy_question_assignment")
     creator_id = Column(Integer, ForeignKey("users.id"), nullable=False)
 
@@ -401,6 +404,10 @@ class BizLocalGradingRecord(Base):
     # 需人工复核标记（平台侧写入时计算）：服务返回 needs_review 非空，
     # 或没有分数（评分失败）→ 1；人工复核录入的记录 → 0
     needs_manual = Column(Integer, nullable=False, default=0)
+    # 服务信封的复核信号与复核总结（v1.0.8 服务约定：needs_review=int 0/1，
+    # review_summary=复核内容汇总）：单独成列供完成报告/导出使用
+    needs_review = Column(Integer, nullable=False, default=0)
+    review_summary = Column(Text, nullable=True)
     is_trial = Column(Boolean, nullable=False, default=False)
     round_note = Column(String(255), nullable=True)
     round_starred = Column(Boolean, nullable=False, default=False)

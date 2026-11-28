@@ -75,12 +75,26 @@ def get_candidate_assignment(db, *, local_package_id: int, student_no: str):
 
 
 def list_candidate_assignments(db, *, local_package_id: int) -> list[BizCandidateAssignment]:
-    """读取试卷包下全部考生归属结果，按考生号稳定排序。"""
-    return list(db.execute(
+    """读取试卷包下全部考生归属结果，按考生号稳定排序。
+
+    纯数字考号按数值升序（12G 卷 858 < 6606 < 29869，数据库字符串序会把
+    29xxx 排到最前、858 排到最后）；非数字考号（33A31003125A3301645 等
+    长考号）按字符串排序，保持既有行为。
+    """
+    records = list(db.execute(
         select(BizCandidateAssignment)
         .where(BizCandidateAssignment.local_package_id == int(local_package_id))
         .order_by(BizCandidateAssignment.student_no.asc())
     ).scalars().all())
+
+    def _student_no_sort_key(record: BizCandidateAssignment) -> tuple:
+        student_no = str(record.student_no or "").strip()
+        if student_no.isdigit():
+            return (0, int(student_no), "")
+        return (1, 0, student_no)
+
+    records.sort(key=_student_no_sort_key)
+    return records
 
 
 def delete_candidate_assignments(db, *, local_package_id: int) -> int:

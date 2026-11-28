@@ -1,7 +1,8 @@
 """试卷包题目归属策略。
 
-普通考试沿用文档解析器产出的题目级 answer_files；特殊考试可以切换到
-MCP 考生归属解析。两条路径都输出 candidate_assignment 统一结构。
+数据库卷（32A 系）走按题干点名文件名的逐题归属；普通考试沿用文档解
+析器产出的题目级 answer_files；33A 等特殊考试切换到 MCP 考生归属解
+析。三条路径都输出 candidate_assignment 统一结构。
 """
 
 from __future__ import annotations
@@ -14,7 +15,15 @@ from typing import Any, Mapping
 
 LEGACY_STRATEGY = "legacy_question_assignment"
 MCP_STRATEGY = "mcp_candidate_assignment"
-SUPPORTED_STRATEGIES = {LEGACY_STRATEGY, MCP_STRATEGY}
+# 数据库卷：题干点名作答文件名，按文件名唯一命中逐题归属，
+# 环境附件（tctest/ 等）不挂题——见 database_paper_assignment 模块说明。
+DATABASE_FILE_ASSIGNMENT = "database_file_assignment"
+SUPPORTED_STRATEGIES = {LEGACY_STRATEGY, MCP_STRATEGY, DATABASE_FILE_ASSIGNMENT}
+
+# 数据库卷的考试/科目名关键词：场次不同卷号会变（32A/42A/…），
+# 但考试名始终带"数据库"（如 数据库技术及应用202611-42A），
+# 用名称识别而不是卷号前缀，避免新场次落到通用策略
+DATABASE_EXAM_KEYWORDS = ("数据库",)
 
 
 def normalize_strategy(value: Any, *, paper_code: str | None = None) -> str:
@@ -27,10 +36,28 @@ def normalize_strategy(value: Any, *, paper_code: str | None = None) -> str:
     return LEGACY_STRATEGY
 
 
-def resolve_exam_strategy(value: Any, *, paper_code: str | None = None) -> str:
-    """由后端按试卷代码决定策略，教师端不需要暴露实现选项。"""
-    if str(paper_code or "").strip().upper() == "33A":
+def resolve_exam_strategy(value: Any, *, paper_code: str | None = None,
+                          exam_name: Any = None) -> str:
+    """由后端按考试/试卷代码决定策略，教师端不需要暴露实现选项。
+
+    判定优先级：
+    1. 33A：历史特殊流程，走 MCP 考生归属解析；
+    2. 考试上显式选择的非默认策略（mcp/database）；
+    3. 考试名含"数据库"→ 数据库卷专用逐题归属（场次/卷号无关）；
+    4. 试卷代码 32 开头（考试名未含关键词时的兜底）；
+    5. 其余走通用 legacy 策略。
+    """
+    resolved_paper = str(paper_code or "").strip().upper()
+    if resolved_paper == "33A":
         return MCP_STRATEGY
+    # 教师在考试上显式选择的策略优先（列默认值 legacy 视为未选择）
+    explicit = str(value or "").strip().lower()
+    if explicit in (MCP_STRATEGY, DATABASE_FILE_ASSIGNMENT):
+        return explicit
+    if any(keyword in str(exam_name or "") for keyword in DATABASE_EXAM_KEYWORDS):
+        return DATABASE_FILE_ASSIGNMENT
+    if resolved_paper.startswith("32"):
+        return DATABASE_FILE_ASSIGNMENT
     return normalize_strategy(value, paper_code=paper_code)
 
 

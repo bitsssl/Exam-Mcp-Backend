@@ -27,6 +27,7 @@ from app.services.file_role_recognition import (
     IMAGE_SUFFIXES,
     STUDENT_ID_PATTERN,
     WORD_SUFFIXES,
+    student_id_from_match as _student_id_from_match,
     answer_file_category as _answer_file_category,
     is_database_answer_file as _database_answer_file,
     is_ignored_attachment,
@@ -204,33 +205,64 @@ def _convert_docs_to_docx(paths: Iterable[Path]) -> dict[Path, Path]:
     word = win32com.client.Dispatch("Word.Application")
     word.Visible = False
     word.DisplayAlerts = 0
+    # 单文档转换重试上限：Word COM 偶发超时/占用（尤其整批并发转换时），
+    # 不重试会静默丢掉整名考生的作答文本（解析结果被当空白卷处理）。
+    max_attempts = 3
     try:
         for path in doc_paths:
             with NamedTemporaryFile(suffix=".docx", delete=False) as temporary_file:
                 temporary = Path(temporary_file.name)
-            document = None
-            try:
-                document = word.Documents.Open(str(path.resolve()), ReadOnly=True)
-                document.SaveAs2(str(temporary), FileFormat=16)
-                document.Close(False)
+            converted_ok = False
+            for attempt in range(1, max_attempts + 1):
                 document = None
-                _validate_docx_file(temporary)
-                converted[path] = temporary
-            except Exception as exc:
-                # 个别 .doc 损坏或被占用时跳过该考生，避免中止整批。
-                logger.warning(f"跳过转换失败的 .doc 学生文档“{path}”：{exc}")
-            finally:
-                if document is not None:
+                try:
+                    document = word.Documents.Open(str(path.resolve()), ReadOnly=True)
+                    document.SaveAs2(str(temporary), FileFormat=16)
                     document.Close(False)
-                if path not in converted and temporary.exists():
+                    document = None
+                    _validate_docx_file(temporary)
+                    converted[path] = temporary
+                    converted_ok = True
+                    break
+                except Exception as exc:
+                    logger.warning(
+                        f".doc 转换第 {attempt}/{max_attempts} 次失败“{path.name}”：{exc}"
+                    )
+                    # Word 进程可能已随单文档异常退出：重试前换新实例
+                    try:
+                        word.Quit()
+                    except Exception:
+                        pass
+                    if attempt < max_attempts:
+                        try:
+                            word = win32com.client.Dispatch("Word.Application")
+                            word.Visible = False
+                            word.DisplayAlerts = 0
+                        except Exception as restart_exc:
+                            logger.warning(f"重新启动 Word 失败，剩余 .doc 文档全部跳过: {restart_exc}")
+                            break
+                finally:
+                    if document is not None:
+                        try:
+                            document.Close(False)
+                        except Exception:
+                            pass
+            if not converted_ok and temporary.exists():
+                try:
                     temporary.unlink()
+                except OSError:
+                    pass
     except Exception:
         for temporary in converted.values():
             if temporary.exists():
                 temporary.unlink()
         raise
     finally:
-        word.Quit()
+        # Word 进程可能已自行退出/崩溃：Quit 失败不掩盖转换结果
+        try:
+            word.Quit()
+        except Exception:
+            pass
     return converted
 
 
@@ -261,8 +293,15 @@ def _convert_doc_to_docx(path: Path) -> tuple[Path, Path | None]:
         raise
     finally:
         if document is not None:
-            document.Close(False)
-        word.Quit()
+            try:
+                document.Close(False)
+            except Exception:
+                pass
+        # Word 进程可能已随转换异常退出：Quit 失败不掩盖原始异常
+        try:
+            word.Quit()
+        except Exception:
+            pass
     return temp_file, temp_file
 
 
@@ -410,16 +449,33 @@ def _parse_reference_document(
 
 
 def _student_id(path: Path, paper: str) -> str:
+    """从考生文档路径提取考号。
+
+    优先文件名，其次逐级向上找父目录。纯数字考号（12G 卷的 858 /
+    29869）即目录/文件名本身，不补试卷前缀；长考号沿用既有规则——
+    来自文件名时文件名整体参与（不拆中间片段）、不含试卷前缀时补上。
+    """
     stem = path.stem
     match = STUDENT_ID_PATTERN.search(stem)
+    matched_in_parent = False
     if not match:
         parent = path.parent
         while parent != parent.parent:
             match = STUDENT_ID_PATTERN.search(parent.name)
             if match:
-                stem = match.group(0)
+                matched_in_parent = True
                 break
             parent = parent.parent
+    if not match:
+        # 全链路无考号：退回既有兜底（文件名整体 + 试卷前缀）
+        if stem.upper().startswith(paper.upper()):
+            return stem
+        return paper + stem
+    if match.lastgroup == "plain":
+        # 纯数字考号：考生目录/文件名即考号本身
+        return match.group(0)
+    if matched_in_parent:
+        return _student_id_from_match(match, paper)
     if stem.upper().startswith(paper.upper()):
         return stem
     return paper + stem
@@ -1568,8 +1624,8 @@ def _student_id_from_folder_path(folder_path: str, paper: str) -> str | None:
         match = STUDENT_ID_PATTERN.search(part)
         if not match:
             continue
-        student_id = match.group(0)
-        return student_id if student_id.upper().startswith(paper.upper()) else paper + student_id
+        student_id = _student_id_from_match(match, paper)
+        return student_id or None
     return None
 
 
@@ -1594,6 +1650,30 @@ def _blank_question_node(node: dict[str, Any], keep_images: bool = False) -> dic
             if isinstance(item, dict)
         ]
     return copied
+
+
+def _folder_has_answer_files(source_dir: Path) -> bool:
+    """考生答题文件夹里是否存在有效作答文件（文件作答类科目）。
+
+    系统/临时文件、素材附件与空文件不算——只有这些的文件夹才是真空白。
+    """
+    if not source_dir.is_dir():
+        return False
+    for file_path in source_dir.rglob("*"):
+        if not file_path.is_file():
+            continue
+        if is_temporary_word_file(file_path) or file_path.name.startswith("~$"):
+            continue
+        if file_path.name.lower() in {"thumbs.db", "desktop.ini"}:
+            continue
+        if is_ignored_attachment(file_path):
+            continue
+        try:
+            if file_path.stat().st_size > 0:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _blank_student_from_template(student_id: str, template: dict[str, Any] | None,
@@ -2242,16 +2322,18 @@ def _repair_student_structures_with_llm(
 
 
 def _tag_table_answer_fields(student: dict[str, Any], document: Path, paper: str) -> None:
-    """11 系表格作答卷：给解析出的题目打上本文档的抽取字段标记
-    （part["_doc_fields"]），供后续按文档与标准条目对位排序/过滤使用。"""
-    if not str(paper or "").strip().upper().startswith("11"):
-        return
+    """表格作答卷（11A/12G 等合并卷）：给解析出的题目打上本文档的抽取字段
+    标记（part["_doc_fields"]），供后续按文档与标准条目对位排序/过滤使用。
+
+    字段抽取是规则读取（docx/xlsx 表格），开销小，对所有考生答卷文档执行；
+    是否按表格作答卷解析由 process_package_documents 按字段命中情况判定。
+    """
     try:
         from app.services.content_mcp_11a import _extract_fields_from_document as _extract_11_fields
 
         doc_fields = _extract_11_fields(document)
     except Exception as exc:
-        logger.warning(f"11 系答卷字段抽取失败: {exc}")
+        logger.warning(f"答卷字段抽取失败: {exc}")
         return
     for part in student.get("result") or []:
         if isinstance(part, dict):
@@ -2316,6 +2398,58 @@ def _align_table_answer_topics(students: list[dict[str, Any]], standard_items: l
             student["question_documents"] = question_documents
 
 
+def _normalized_answer_line(line) -> str:
+    """作答行的归一化文本：去空白/全半角标点并转小写，用于题干行比对。"""
+    return re.sub(
+        r"[\s（）()【】\[\]、，,。．：:；;？?！!“”‘’「」『』]+",
+        "",
+        str(line or ""),
+    ).lower()
+
+
+def _strip_stem_lines_from_students(students, standard_items_for_alignment) -> None:
+    """剔除考生作答里与题干逐行重复的内容。
+
+    Word/文本作答卷的答卷文档里印着题目原文，考生在题目下方作答；按题
+    切分后，题干行会混进 answer。这里把与标准题干逐行重复（归一化后一致）
+    的行剔除，只保留考生自己写的内容；考生作答行不会与题干行完全一致，
+    不受影响。未提供标准条目（无比对来源）时不做处理。
+    """
+    stem_lines: set[str] = set()
+    for item in standard_items_for_alignment or []:
+        if not isinstance(item, dict):
+            continue
+        for line in str(item.get("question_text") or "").splitlines():
+            normalized_line = _normalized_answer_line(line)
+            if normalized_line:
+                stem_lines.add(normalized_line)
+    if not stem_lines:
+        return
+    for student in students or []:
+        if not isinstance(student, dict):
+            continue
+        for major in student.get("result") or []:
+            if not isinstance(major, dict):
+                continue
+            subs = major.get("sub_question")
+            sub_items = subs if isinstance(subs, list) and subs else [major]
+            for sub in sub_items:
+                if not isinstance(sub, dict):
+                    continue
+                answer_text = str(sub.get("answer") or "")
+                if not answer_text:
+                    continue
+                kept = []
+                for line in answer_text.splitlines():
+                    normalized_line = _normalized_answer_line(line)
+                    if normalized_line and normalized_line in stem_lines:
+                        continue  # 题干原文行：剔除
+                    kept.append(line)
+                cleaned = "\n".join(kept).strip()
+                if cleaned != answer_text:
+                    sub["answer"] = cleaned
+
+
 def process_package_documents(
     student_documents: list[Path],
     existing_json: Path | None,
@@ -2372,8 +2506,8 @@ def process_package_documents(
             for document in sorted(student_documents, key=lambda item: item.name.lower()):
                 student_id = _student_id(document, paper)
                 if document.suffix.lower() in {".xlsx", ".xlsm"}:
-                    # 11 系等表格作答卷：Excel 答卷逐份解析为题目（表格行
-                    # 文本作为作答内容），与 Word 答卷题目并列参与合并与评分。
+                    # 表格作答卷（11A/12G 等）：Excel 答卷逐份解析为题目（表格
+                    # 行文本作为作答内容），与 Word 答卷题目并列参与合并与评分。
                     try:
                         student = _parse_student_xlsx_document(document, student_id)
                     except Exception as exc:
@@ -2381,8 +2515,7 @@ def process_package_documents(
                             f"跳过解析失败的学生 Excel 文档“{document}”：{exc}"
                         )
                         continue
-                    if str(paper or "").strip().upper().startswith("11"):
-                        _tag_table_answer_fields(student, document, paper)
+                    _tag_table_answer_fields(student, document, paper)
                     students.append(student)
                     student_source_dirs[student_id] = document.parent
                     continue
@@ -2461,11 +2594,31 @@ def process_package_documents(
     students = merged_students
     # 多数票大题数之外的多余部分裁掉：代码文档/重复文档被误切成
     # "大题customers"等，会产生试卷结构之外的 5.x/8.x 题号
-    # 11 系表格作答卷：考生每份答卷文档一道题，按文档抽取字段与标准条目
-    # 题干要求标签的重合度对位到标准条目（未填写模板、非本场考试的作答
-    # 文档丢弃），并跳过多数票裁剪与题号识别修复（对位本身就是结构整理）。
+    # 表格作答卷（11A/12G 等合并卷）：考生每份答卷文档一道题，按文档抽取
+    # 字段与标准条目题干要求标签的重合度对位到标准条目（未填写模板、非
+    # 本场考试的作答文档丢弃），并跳过多数票裁剪与题号识别修复（对位本身
+    # 就是结构整理）。
+    # 是否表格作答卷按内容判定：多数考生答卷文档抽到了"要求/答案"字段表
+    # （_doc_fields 非空）且本次解析带标准条目——不再按试卷前缀（"11"）
+    # 硬编码，12G 等新卷型同走此路径；33A 等无字段表的卷型维持原流程。
+    def _part_has_doc_fields(part: dict[str, Any]) -> bool:
+        doc_fields = part.get("_doc_fields")
+        return isinstance(doc_fields, dict) and any(
+            str(value or "").strip() for value in doc_fields.values()
+        )
+
+    students_with_doc_fields = sum(
+        1
+        for student in students
+        if any(
+            _part_has_doc_fields(part)
+            for part in student.get("result") or []
+            if isinstance(part, dict)
+        )
+    )
     is_table_answer_paper = (
-        str(paper or "").strip().upper().startswith("11")
+        bool(students)
+        and students_with_doc_fields * 2 > len(students)
         and bool(standard_items_for_alignment)
     )
     deterministic_repair_stats: dict[str, Any] = {}
@@ -2564,7 +2717,17 @@ def process_package_documents(
         student_id = _student_id_from_folder_path(folder_path, paper)
         if not student_id or student_id in known_student_ids:
             continue
-        students.append(_blank_student_from_template(student_id, template_student, keep_images=template_from_blank_paper))
+        blank_student = _blank_student_from_template(student_id, template_student, keep_images=template_from_blank_paper)
+        # 文件作答类科目（如数字媒体 33A）：KS 里的音频/视频/图片/Unity 工程
+        # 就是考生作答，解析不出 Word/Excel 文档不代表空白。答题文件夹里
+        # 存在有效作答文件时取消空白标记，避免文件作答卷出现大面积
+        # "空白试卷"误报（如 343 人里 315 人被误标空白）。
+        # folder_path 是相对 input_root 的路径字符串，_folder_has_answer_files
+        # 需要 Path 对象，必须先拼回输入根目录。
+        if input_root and _folder_has_answer_files(input_root / folder_path):
+            blank_student["is_blank"] = False
+            blank_student.pop("blank_reason", None)
+        students.append(blank_student)
         known_student_ids.add(student_id)
 
     student_ids = [str(student.get("id") or "").strip() for student in students if student.get("id")]
@@ -2600,9 +2763,22 @@ def process_package_documents(
         paper,
     )
 
-    # 考生清单按学号排序：解析顺序原为"文档文件名排序+空白卷追加"，
-    # 与文件夹顺序（学号序）不一致；统一按学号排，展示从第一个文件夹开始
-    students.sort(key=lambda item: str(item.get("id") or ""))
+    # 考生清单按考号排序：解析顺序原为"文档文件名排序+空白卷追加"，
+    # 与文件夹顺序（学号序）不一致；统一按考号排，展示从第一个文件夹开始。
+    # 纯数字考号按数值升序（12G 卷 858 < 6606 < 29869——字符串序会把
+    # 29xxx 排到最前、858 排到最后，看起来"倒着来"）；非数字考号
+    # （33A31003125A3301645 等长考号）按字符串排序，保持既有行为。
+    def _student_sort_key(item: dict[str, Any]) -> tuple:
+        student_id = str(item.get("id") or "").strip()
+        if student_id.isdigit():
+            return (0, int(student_id), "")
+        return (1, 0, student_id)
+
+    # 题干去重：答卷文档里印着题目原文，按题切分后题干行会混进各题作答；
+    # 剔除与标准题干逐行重复的行，只保留考生自己写的内容
+    _strip_stem_lines_from_students(students, standard_items_for_alignment)
+
+    students.sort(key=_student_sort_key)
 
     students_json = output_dir / "students.json"
     students_json.write_text(

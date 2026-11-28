@@ -369,13 +369,29 @@ def parse_root(root_dir: str, out_dir: str = "", only_student: str = None,
                 if is_system_file(fn):
                     continue
                 pf = Path(dirpath) / fn
-                if pf.resolve() in (mapping_path, summary_path):
-                    continue
+                try:
+                    if pf.resolve() in (mapping_path, summary_path):
+                        continue
 
-                rel = pf.relative_to(root)
-                file_size = pf.stat().st_size if pf.exists() else 0
-                is_empty = not file_has_meaningful_content(pf)
-                question, subtype, reason, manual = classify_file(pf, root, dw_roots)
+                    rel = pf.relative_to(root)
+                    file_size = pf.stat().st_size if pf.exists() else 0
+                    is_empty = not file_has_meaningful_content(pf)
+                    question, subtype, reason, manual = classify_file(pf, root, dw_roots)
+                except OSError:
+                    # 单个文件读取失败（如超过 Windows 260 字符路径限制的
+                    # 工程临时文件）：记录为无法读取，不再打崩整包解析
+                    add_row({
+                        "folder": (Path(dirpath).relative_to(root)).parts[0],
+                        "file_rel": str(Path(dirpath, fn).relative_to(root)).replace("\\", "/"),
+                        "size_bytes": 0,
+                        "sniff_type": "UNREADABLE",
+                        "question": "UNKNOWN",
+                        "subtype": "读取失败",
+                        "reason": "文件无法读取（路径过长或被占用），请人工核对该文件",
+                        "manual": "Y",
+                        "is_empty": "Y",
+                    })
+                    continue
                 if is_empty:
                     reason += " [空文件/无内容]"
                     subtype += " [EMPTY]"

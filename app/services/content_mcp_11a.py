@@ -71,9 +71,18 @@ W = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
 _MC_FALLBACK = "{http://schemas.openxmlformats.org/markup-compatibility/2006}Fallback"
 
 
+_PAPER_CODE_SHAPE_RE = re.compile(r"^\d{2}[A-Za-z]$")
+
+
 def is_supported_paper(paper_code: Any) -> bool:
-    """流水线路由入口：该试卷代码是否由本服务处理（11 系前缀匹配）。"""
-    return str(paper_code or "").strip().upper().startswith(PAPER_PREFIX)
+    """流水线路由入口：该试卷代码是否由本服务处理。
+
+    原先仅按 11 系前缀匹配；大学信息技术系列新卷（12G 等）与 11A 使用
+    同一套答卷模板与字段关键字，同样走内容抽取——凡"两位数字+一位
+    字母"形态的卷号（11A/12G/13H…）都交给本服务。考生文档里抽不到
+    字段表的（如文件作答类 33A）抽取内容自然为空，不影响其原有归属。
+    """
+    return bool(_PAPER_CODE_SHAPE_RE.match(str(paper_code or "").strip().upper()))
 
 
 def _is_skipped_file(name: str) -> bool:

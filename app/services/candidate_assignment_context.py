@@ -46,7 +46,13 @@ def _find_file(package_root: Path, relative_path: str) -> Path | None:
     relative = _text(relative_path).lstrip("/")
     if not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
         return None
-    candidates = [package_root / relative, package_root / "input" / relative]
+    # 归属档案里的答卷文档插图相对 parsed/ 目录（media/<学号>_KS/…），
+    # 与 KS 散文件（相对包根 / 相对 input/）的基准不同，三种基准都探测
+    candidates = [
+        package_root / relative,
+        package_root / "input" / relative,
+        package_root / "parsed" / relative,
+    ]
     for candidate in candidates:
         if candidate.is_file():
             return candidate.resolve()

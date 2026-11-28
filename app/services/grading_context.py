@@ -46,6 +46,12 @@ def _safe_path(base_dir: Path, value: Any) -> Path | None:
     return resolved if resolved.is_file() else None
 
 
+def _safe_image_path(package_root: Path, value: Any) -> Path | None:
+    """解析产物题目节点里的图片引用相对 parsed/ 目录（media/<学号>_KS/…），
+    兼容直接相对包根的旧引用——两处都找不到时返回 None。"""
+    return _safe_path(package_root, value) or _safe_path(package_root / "parsed", value)
+
+
 def _iter_questions(student: dict[str, Any]):
     for major_index, major in enumerate(student.get("result") or [], 1):
         if not isinstance(major, dict):
@@ -363,7 +369,7 @@ def build_grading_context(
             for image in target.get("images") or []:
                 if "blank_paper/" in _norm(image).lower():
                     continue
-                path = _safe_path(package_root, image)
+                path = _safe_image_path(package_root, image)
                 if path:
                     images.append(str(path))
         else:
@@ -371,6 +377,16 @@ def build_grading_context(
                 item["path"] for item in files
                 if str(item.get("mime_type") or "").startswith("image/")
             ]
+            # 归属档案只收 KS 散文件；答卷文档里按题切出的插图（关系图、
+            # 界面截图等）记录在 students.json 的题目节点 images 上，同样
+            # 是该题的作答内容——合并进图片清单，否则 2.2 这类贴图题在
+            # 有归属档案时拿不到任何视觉输入
+            for image in target.get("images") or []:
+                if "blank_paper/" in _norm(image).lower():
+                    continue
+                path = _safe_image_path(package_root, image)
+                if path and str(path) not in images:
+                    images.append(str(path))
 
     answer_text = ""
     if target:
@@ -437,6 +453,23 @@ def build_grading_context(
                 paths.append(relative)
         if paths:
             question_images_map[code] = paths
+    # 答卷文档按题切出的插图（解析产物题目节点 images）同样按题入映射：
+    # 数据库卷第二大题是编排服务一次评 2.1–2.5，服务按 answer_images_json
+    # 的题号键取对应的关系图/界面截图——没有归属文件的贴图题（如 2.2
+    # 关系图）只有这里才有图。
+    for map_qno, map_item, _map_major in (_iter_questions(student) if student else []):
+        doc_images: list[str] = []
+        for image in map_item.get("images") or []:
+            if "blank_paper/" in _norm(image).lower():
+                continue
+            path = _safe_image_path(package_root, image) if package_root else None
+            if path:
+                doc_images.append(str(path))
+        if doc_images:
+            existing = question_images_map.setdefault(map_qno, [])
+            for image_path in doc_images:
+                if image_path not in existing:
+                    existing.append(image_path)
     question_images_map[str(question_no or "")] = list(images or [])
     context = {
         "answer_text": answer_text or file_text,

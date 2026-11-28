@@ -24,11 +24,13 @@ from app.services.candidate_assignment_store import (
 )
 from app.services.parser_mcp_marketplace import parse_exam_folder
 from app.services.assignment_strategies import (
+    DATABASE_FILE_ASSIGNMENT,
     LEGACY_STRATEGY,
     MCP_STRATEGY,
     build_legacy_assignment_result,
     normalize_strategy,
 )
+from app.services.database_paper_assignment import build_database_assignment_result
 
 
 ASSIGNMENT_ARTIFACT_RELATIVE_PATH = "parsed/candidate-assignment/candidate-assignments.json"
@@ -133,11 +135,12 @@ def _attach_content_extraction(
 
 
 def _clear_text_paper_question_files(assignment_result: dict[str, Any]) -> None:
-    """11 系纯文本卷：考生作答在抽取内容里，归属题目不再挂文件。
+    """11 系纯文本卷：考生作答在抽取内容里，归属结果不再保留任何文件。
 
-    试卷包 KS 里的杂项文件（如 tctest 数据库备份 sdata.mdb）是旧题目级
-    文件提取结果并入的，不是本题答案——全部清空，文件计数归零，避免
-    报告与列表里出现"瞎抽取"的文件。
+    试卷包 KS 里的杂项文件（如 ExcelA.xlsx）是旧题目级文件提取结果并入
+    的，不是本题答案——题目挂文件、未归属文件（unassignedFiles）、考生
+    文件清单全部清空，考生与包级文件计数同步归零，避免内容抽取考试的
+    报告混入旧流程的文件（上线口径：内容抽取卷的归属结果里只有文本内容）。
     """
     for student in assignment_result.get("students") or []:
         if not isinstance(student, dict):
@@ -145,8 +148,16 @@ def _clear_text_paper_question_files(assignment_result: dict[str, Any]) -> None:
         for question in student.get("questions") or []:
             if isinstance(question, dict):
                 question["files"] = []
+                question["fileCount"] = 0
+        student["files"] = []
+        student["unassignedFiles"] = []
         student["fileCount"] = 0
+        student["emptyFileCount"] = 0
         student["abnormalFileCount"] = 0
+    summary = assignment_result.get("summary")
+    if isinstance(summary, dict):
+        summary["fileCount"] = 0
+        summary["abnormalFileCount"] = 0
 
 
 def parse_candidate_assignments(
@@ -164,6 +175,18 @@ def parse_candidate_assignments(
     卷型只读对应后缀的考生答卷文档。
     """
     resolved_strategy = normalize_strategy(strategy, paper_code=paper_code)
+    if resolved_strategy == DATABASE_FILE_ASSIGNMENT:
+        # 数据库卷（32A 系）：题干点名作答文件名，按文件名逐题归属；
+        # 作答文本以 students.json 逐题 answer 为准，这里只做文件归属，
+        # 不做 11 系的内容抽取。
+        assignment_result = build_database_assignment_result(parsed_students)
+        assignment_result["paperCode"] = str(paper_code or "")
+        output_path = Path(output_dir)
+        output_path.mkdir(parents=True, exist_ok=True)
+        (output_path / "candidate-assignments.json").write_text(
+            json.dumps(assignment_result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        return assignment_result
     if resolved_strategy == LEGACY_STRATEGY:
         assignment_result = build_legacy_assignment_result(parsed_students)
         assignment_result["paperCode"] = str(paper_code or "")
@@ -208,7 +231,14 @@ def parse_candidate_assignments(
             prefer_suffix=content_extract_suffix,
             question_answer_texts=question_answer_texts,
         )
-        _clear_text_paper_question_files(assignment_result)
+        # 表格作答文本卷（11A/12G 等）：考生作答在抽取内容里，归属题目不再
+        # 挂 KS 杂项文件。仅在内容抽取真正有产出（有考生命中）时才清空——
+        # 抽取失败时保留文件归属，避免整包"文本内容=无、文件数=0"全空。
+        if any(
+            isinstance(student, dict) and student.get("extractedContent")
+            for student in assignment_result.get("students") or []
+        ):
+            _clear_text_paper_question_files(assignment_result)
         output_path = Path(output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
         (output_path / "candidate-assignments.json").write_text(
@@ -229,7 +259,10 @@ def parse_candidate_assignments(
         paper_code=str(paper_code or "").strip(),
     )
     _attach_content_extraction(assignment_result, root_dir, str(paper_code or ""), prefer_suffix=content_extract_suffix)
-    _clear_text_paper_question_files(assignment_result)
+    # 注意：这里不能调用 _clear_text_paper_question_files——那是 11 系纯文本卷
+    # 专用逻辑（文本题答案在抽取字段里，KS 杂项文件要清空）。文件作答卷
+    # （数字媒体 33A 等）的 KS 工程文件就是考生答案，清空会导致抽取文件数
+    # 全 0、考生被误标空白。各卷型按自己的策略走，互不混用。
     artifact_path = output_path / "candidate-assignments.json"
     artifact_path.write_text(
         json.dumps(assignment_result, ensure_ascii=False, indent=2),

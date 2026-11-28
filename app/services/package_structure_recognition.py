@@ -29,6 +29,7 @@ from app.services.file_role_recognition import (
     is_answer_supporting_document,
     is_blank_supporting_document,
     is_ignored_attachment,
+    student_id_from_match,
 )
 
 MAX_TREE_PREVIEW_ENTRIES = 40
@@ -66,7 +67,11 @@ def infer_paper_prefix(input_root) -> str:
 # ==================== 学号提取（自 parser _student_id_from_folder_path 原样搬迁） ====================
 
 def extract_student_id(folder_path: str, paper: str = "") -> Optional[str]:
-    """从文件夹路径的任一层提取学号；学号不含试卷前缀时补上（如 32A）。"""
+    """从文件夹路径的任一层提取学号。
+
+    长考号（如 33A31003125A3301645）不含试卷前缀时补上；纯数字考号
+    （12G 卷的 858 / 6619 / 29869）即目录名本身，不补前缀。
+    """
     parts = [
         part.strip()
         for part in str(folder_path or "").replace("\\", "/").split("/")
@@ -76,10 +81,8 @@ def extract_student_id(folder_path: str, paper: str = "") -> Optional[str]:
         match = STUDENT_ID_PATTERN.search(part)
         if not match:
             continue
-        student_id = match.group(0)
-        if not paper or student_id.upper().startswith(paper.upper()):
-            return student_id
-        return paper + student_id
+        student_id = student_id_from_match(match, paper)
+        return student_id or None
     return None
 
 

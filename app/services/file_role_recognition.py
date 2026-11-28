@@ -25,11 +25,36 @@ EXCEL_ANSWER_SUFFIXES = {".xlsx", ".xls"}
 DATABASE_ANSWER_SUFFIXES = {".mdf", ".ldf", ".bak", ".dmp", ".sql", ".db", ".dump"}
 DATABASE_ANSWER_KEYWORDS = ("BAK", "BACKUP", "DATABASE", "DB", "SQL", "MDF", "LDF")
 
-# 学号形态：<数字试卷前缀><字母><长数字学号>，可带一段"字母+数字"尾段。
-# 兼容 33A31003125A3301645（字母前 8 位数字）与 11A3102512611110102（字母前
-# 仅 2 位数字）两种卷型；\d+ 不设上限并由可选尾段一次吃满全串，避免
-# search 截到中间片段。
-STUDENT_ID_PATTERN = re.compile(r"\d+[A-Za-z]\d{6,}(?:[A-Za-z]\d+)?")
+# 学号形态（两种，按序匹配）：
+# 1) 长考号：<数字试卷前缀><字母><长数字学号>，可带一段"字母+数字"尾段。
+#    兼容 33A31003125A3301645（字母前 8 位数字）与 11A3102512611110102（字母前
+#    仅 2 位数字）两种卷型；\d+ 不设上限并由可选尾段一次吃满全串，避免
+#    search 截到中间片段。
+# 2) 纯数字考号：3~12 位连续数字，考生目录/文件名直接以考号命名
+#    （12G 卷的 858 / 6619 / 29869 等）。前后加界卫避免误截：
+#    - 前面不能是字母或数字：不从 "12G29869"、UUID 哈希串里截段；
+#    - 后面不能是数字或 "-字母"：不从 "大学信息技术202611-G"、"AUC01"
+#      这类试卷名/素材名里截段。
+STUDENT_ID_PATTERN = re.compile(
+    r"(?P<composite>(?<![A-Za-z0-9])\d+[A-Za-z]\d{6,}(?:[A-Za-z]\d+)?)"
+    r"|(?P<plain>(?<![A-Za-z0-9])\d{3,12}(?!\d)(?![-_]?[A-Za-z]))"
+)
+
+
+def student_id_from_match(match, paper: str = "") -> str:
+    """从 STUDENT_ID_PATTERN 的匹配结果取考号。
+
+    纯数字考号（plain 分支）就是考生目录/文件名本身，不补试卷前缀；
+    长考号（composite 分支）沿用既有规则：不含试卷前缀时补上（如 32A）。
+    """
+    student_id = str(match.group(0) or "").strip()
+    if not student_id:
+        return ""
+    if student_id.isdigit():
+        return student_id
+    if not paper or student_id.upper().startswith(paper.upper()):
+        return student_id
+    return paper + student_id
 
 ANSWER_SUPPORTING_KEYWORDS = (
     "answer",
