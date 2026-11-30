@@ -6,6 +6,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import mimetypes
 import re
@@ -13,9 +14,10 @@ import os
 import shutil
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 from app.models.engine import get_db
+from app.services.assignment_strategies import build_stem_image_digests
 from app.services.candidate_assignment_context import build_assignment_files
 from app.services.candidate_assignment_store import get_candidate_assignment
 
@@ -305,6 +307,65 @@ def create_legacy_answer_workspace(
         return None
 
 
+_STEM_IMAGE_DIGEST_CACHE: dict[str, set[str]] = {}
+
+
+def _stem_image_digests_for(package_root: Path | None,
+                            students: list[dict[str, Any]] | None) -> set[str]:
+    """题干配图摘要集合（按 parsed 目录缓存）：空白卷同图 ∪ 跨考生共享插图。
+
+    题干配图来自试卷模板——同一张图会原样出现在多名考生的答卷文档里；
+    考生自己贴/改的图摘要唯一。供评阅视觉证据与取证层共用同一套判定：
+    题目配图不进入任何题目的取证/视觉判分证据。
+    """
+    if package_root is None:
+        return set()
+    parsed_dir = package_root / "parsed"
+    cache_key = str(parsed_dir)
+    cached = _STEM_IMAGE_DIGEST_CACHE.get(cache_key)
+    if cached is None:
+        cached = build_stem_image_digests(students or [], parsed_dir)
+        _STEM_IMAGE_DIGEST_CACHE[cache_key] = cached
+    return cached
+
+
+def _is_stem_image(path_value: str, package_root: Path | None,
+                   stem_digests: set[str],
+                   image_roles: Mapping[str, Any] | None = None) -> bool:
+    """题目配图判定：题节点 image_roles 优先（新解析数据），其余按
+    空白卷/跨考生共享摘要比对（stem_digests 已含两类信号）。
+
+    image_roles 的键是题节点里的相对引用（media/<学号>_KS/imageN.png），
+    判定时拿到的可能是绝对路径——按“路径以角色键结尾”匹配。
+    """
+    if not path_value:
+        return False
+    ref = str(path_value).replace("\\", "/").strip()
+    if isinstance(image_roles, Mapping) and image_roles:
+        for role_key, role in image_roles.items():
+            norm_key = str(role_key or "").replace("\\", "/").strip()
+            if not norm_key or role not in ("题目配图", "考生截图"):
+                continue
+            if ref == norm_key or ref.endswith("/" + norm_key):
+                return role == "题目配图"
+    if not stem_digests:
+        return False
+    candidates = [Path(ref)]
+    if package_root is not None:
+        candidates.append(package_root / ref)
+        parsed_ref = package_root / "parsed" / ref
+        candidates.append(parsed_ref)
+        if ref.lower().startswith("media/"):
+            candidates.append(parsed_ref.parent / ref[len("media/"):])
+    for candidate in candidates:
+        if candidate.is_file():
+            try:
+                return hashlib.md5(candidate.read_bytes()).hexdigest() in stem_digests
+            except OSError:
+                return False
+    return False
+
+
 def build_grading_context(
     package: Any,
     student_no: str,
@@ -340,6 +401,10 @@ def build_grading_context(
 
     files: list[dict[str, Any]] = []
     images: list[str] = []
+    # 题干配图/考生截图判定材料：题节点 image_roles（新解析数据）优先，
+    # 旧数据按空白卷图片摘要比对——题目配图不进取证/视觉判分证据
+    stem_image_digests = _stem_image_digests_for(package_root, package.parsed_students if package else None)
+    node_image_roles = target.get("image_roles") if isinstance(target, dict) else None
     candidate_assignment = _load_candidate_assignment(package, student_no)
     candidate_assignment_codes: list[str] = []
     if candidate_assignment and package_root and package_root.is_dir():
@@ -353,6 +418,38 @@ def build_grading_context(
             package_root=package_root,
         )
     if target and package_root and package_root.is_dir():
+        # 答卷文档插图（考生截图）不进归属档案/“答案结果文件”，但评阅仍需要
+        # 它：在上下文里合成为文件条目并入 files/answer_files_json（服务的
+        # 文件交付凭证与取证容忍链路依赖它），同时进 images 视觉清单
+        # （题目配图已排除，不进任何证据）。
+        def _candidate_image_entries() -> list[dict[str, Any]]:
+            entries: list[dict[str, Any]] = []
+            existing_paths = {str(item.get("path") or "") for item in files}
+            for image in target.get("images") or []:
+                if "blank_paper/" in _norm(image).lower():
+                    continue
+                path = _safe_image_path(package_root, image)
+                if not path or _is_stem_image(str(path), package_root, stem_image_digests, node_image_roles):
+                    continue
+                if str(path) in existing_paths:
+                    continue
+                try:
+                    rel = path.relative_to(package_root).as_posix()
+                except ValueError:
+                    rel = str(path)
+                entries.append({
+                    "file_name": path.name,
+                    "file_type": "图片",
+                    "extension": path.suffix.lower(),
+                    "mime_type": mimetypes.guess_type(path.name)[0] or "image/png",
+                    "relative_path": rel,
+                    "storage_path": rel,
+                    "path": str(path),
+                    "role": "answer",
+                })
+                existing_paths.add(str(path))
+            return entries
+
         if not candidate_assignment:
             answer_files = target.get("answer_files") or {}
             # 部分旧试卷包只在考生节点保存附件；旧包继续沿用原有归属逻辑。
@@ -366,27 +463,19 @@ def build_grading_context(
                 parsed = _file_item(item, package_root)
                 if parsed:
                     files.append(parsed)
-            for image in target.get("images") or []:
-                if "blank_paper/" in _norm(image).lower():
-                    continue
-                path = _safe_image_path(package_root, image)
-                if path:
-                    images.append(str(path))
-        else:
+            files.extend(_candidate_image_entries())
             images = [
                 item["path"] for item in files
                 if str(item.get("mime_type") or "").startswith("image/")
+                and not _is_stem_image(str(item["path"]), package_root, stem_image_digests, node_image_roles)
             ]
-            # 归属档案只收 KS 散文件；答卷文档里按题切出的插图（关系图、
-            # 界面截图等）记录在 students.json 的题目节点 images 上，同样
-            # 是该题的作答内容——合并进图片清单，否则 2.2 这类贴图题在
-            # 有归属档案时拿不到任何视觉输入
-            for image in target.get("images") or []:
-                if "blank_paper/" in _norm(image).lower():
-                    continue
-                path = _safe_image_path(package_root, image)
-                if path and str(path) not in images:
-                    images.append(str(path))
+        else:
+            files.extend(_candidate_image_entries())
+            images = [
+                item["path"] for item in files
+                if str(item.get("mime_type") or "").startswith("image/")
+                and not _is_stem_image(str(item["path"]), package_root, stem_image_digests, node_image_roles)
+            ]
 
     answer_text = ""
     if target:
@@ -445,12 +534,16 @@ def build_grading_context(
             if not isinstance(item, dict):
                 continue
             # 相对路径按数据集根目录原样透传（服务端 _parse_platform_mapping
-            # 会从 media_path 向上推断 base_dir 后自行解析，含 Unity 目录）。
+            # 会从 media_path 向上推断数据集根后自行解析，含 Unity 目录）。
             relative = str(
                 item.get("relativePath") or item.get("relative_path") or ""
             ).replace("\\", "/").strip()
-            if relative:
-                paths.append(relative)
+            if not relative:
+                continue
+            # 题干配图（与空白卷同图）不是考生作答：不进任何题目的视觉证据
+            if _is_stem_image(relative, package_root, stem_image_digests):
+                continue
+            paths.append(relative)
         if paths:
             question_images_map[code] = paths
     # 答卷文档按题切出的插图（解析产物题目节点 images）同样按题入映射：
@@ -459,11 +552,12 @@ def build_grading_context(
     # 关系图）只有这里才有图。
     for map_qno, map_item, _map_major in (_iter_questions(student) if student else []):
         doc_images: list[str] = []
+        map_item_roles = map_item.get("image_roles") if isinstance(map_item, dict) else None
         for image in map_item.get("images") or []:
             if "blank_paper/" in _norm(image).lower():
                 continue
             path = _safe_image_path(package_root, image) if package_root else None
-            if path:
+            if path and not _is_stem_image(str(path), package_root, stem_image_digests, map_item_roles):
                 doc_images.append(str(path))
         if doc_images:
             existing = question_images_map.setdefault(map_qno, [])

@@ -20,6 +20,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Any, Iterable
 
+from app.services.assignment_strategies import build_stem_image_digests
 from app.services.file_role_recognition import (
     DATABASE_ANSWER_KEYWORDS,
     DATABASE_ANSWER_SUFFIXES,
@@ -2450,6 +2451,73 @@ def _strip_stem_lines_from_students(students, standard_items_for_alignment) -> N
                     sub["answer"] = cleaned
 
 
+def _iter_answer_nodes(students: list[dict[str, Any]]):
+    """遍历考生结构里的全部题目节点（大题节点与小题节点）。"""
+    for student in students or []:
+        result = student.get("result") if isinstance(student, dict) else None
+        for major in result or []:
+            if not isinstance(major, dict):
+                continue
+            subs = major.get("sub_question")
+            if isinstance(subs, list) and subs:
+                for sub in subs:
+                    if isinstance(sub, dict):
+                        yield sub
+            yield major
+
+
+def annotate_image_roles(
+    students: list[dict[str, Any]],
+    media_root: Path,
+    stem_image_digests: set[str],
+) -> None:
+    """按题干配图摘要集合给答卷插图打“题目配图 / 考生截图”角色标注。
+
+    集合来自 build_stem_image_digests（空白卷同图 ∪ 跨考生共享插图）：
+    命中 → 题目配图（考生没动过的题干原图）；未命中 → 考生截图（考生
+    新贴/改动的图，属作答证据）。标注追加在占位符后的（）里——占位符
+    本身格式不变，前端与评分服务的占位符解析不受影响；题目节点同步写入
+    image_roles 映射，供取证与展示层程序化区分两类图。考生媒体文件缺失
+    （磁盘上没有）时按考生截图处理，与既有行为一致。
+    """
+
+    def _resolve_image_path(ref_value: str) -> Path | None:
+        ref = str(ref_value or "").replace("\\", "/").strip()
+        if not ref:
+            return None
+        candidates = [media_root / ref]
+        if ref.lower().startswith("media/"):
+            candidates.append(media_root / ref[len("media/"):])
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
+        return None
+
+    for node in _iter_answer_nodes(students):
+        roles: dict[str, str] = {}
+        for ref in node.get("images") or []:
+            ref = str(ref or "").strip()
+            if not ref or ref in roles:
+                continue
+            image_path = _resolve_image_path(ref)
+            role = "考生截图"
+            if image_path is not None:
+                try:
+                    digest = hashlib.md5(image_path.read_bytes()).hexdigest()
+                except OSError:
+                    digest = ""
+                if digest and digest in stem_image_digests:
+                    role = "题目配图"
+            roles[ref] = role
+            marker = f"----{ref}----"
+            for field in ("question", "answer"):
+                text_value = node.get(field)
+                if isinstance(text_value, str) and marker in text_value:
+                    node[field] = text_value.replace(marker, f"{marker}（{role}）")
+        if roles:
+            node["image_roles"] = roles
+
+
 def process_package_documents(
     student_documents: list[Path],
     existing_json: Path | None,
@@ -2779,6 +2847,17 @@ def process_package_documents(
     _strip_stem_lines_from_students(students, standard_items_for_alignment)
 
     students.sort(key=_student_sort_key)
+
+    # 题干配图与考生截图标注：题干原图来自试卷模板，与空白卷里的同图字节
+    # 一致——以空白卷图片摘要比对区分两类图。标注写进占位符后的（）里，
+    # 题节点 image_roles 供取证/展示层程序化区分；空白卷摘要缺失（空白卷
+    # 未解析/解析失败）时不标注——无法判别时输出标签反而会误导。
+    # 题干配图摘要集合：空白卷同图 ∪ 跨考生共享插图（≥2 名考生携带同一
+    # 摘要即模板图）；标注写进占位符后的（）里，题节点 image_roles 供
+    # 取证/展示层程序化区分。集合为空（空白卷与共享信号都缺失）时不标注。
+    stem_image_digests = build_stem_image_digests(students, Path(output_dir))
+    if stem_image_digests:
+        annotate_image_roles(students, Path(output_dir) / "media", stem_image_digests)
 
     students_json = output_dir / "students.json"
     students_json.write_text(

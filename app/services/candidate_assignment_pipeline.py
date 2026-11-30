@@ -178,7 +178,8 @@ def parse_candidate_assignments(
     if resolved_strategy == DATABASE_FILE_ASSIGNMENT:
         # 数据库卷（32A 系）：题干点名作答文件名，按文件名逐题归属；
         # 作答文本以 students.json 逐题 answer 为准，这里只做文件归属，
-        # 不做 11 系的内容抽取。
+        # 不做 11 系的内容抽取。答卷文档插图不进归属档案（作答文本占位符
+        # 已随题展示，评阅视觉证据由 build_grading_context 从题节点提供）。
         assignment_result = build_database_assignment_result(parsed_students)
         assignment_result["paperCode"] = str(paper_code or "")
         output_path = Path(output_dir)

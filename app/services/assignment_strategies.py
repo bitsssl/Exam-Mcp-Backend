@@ -7,11 +7,12 @@
 
 from __future__ import annotations
 
-from collections import defaultdict
+import hashlib
+import re
+from collections import Counter, defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Mapping
-
 
 LEGACY_STRATEGY = "legacy_question_assignment"
 MCP_STRATEGY = "mcp_candidate_assignment"
@@ -171,3 +172,89 @@ def build_legacy_assignment_result(students: list[Mapping[str, Any]] | None) -> 
         "warnings": [],
         "students": output_students,
     }
+
+
+# ============================================================
+# 题干配图 / 考生截图 判定（答卷文档插图的角色分类）
+# ============================================================
+
+_IMAGE_DIGEST_SUFFIXES = {".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp"}
+
+
+def resolve_student_image_path(parsed_dir: Path, ref: str) -> Path | None:
+    """把题节点 images 里的引用（media/<学号>_KS/imageN.png，相对 parsed 目录）
+    解析成磁盘文件路径；解析不到返回 None。"""
+    ref = str(ref or "").replace("\\", "/").strip()
+    if not ref or ref.lower().startswith("blank_paper/"):
+        return None
+    candidates = [Path(parsed_dir) / ref]
+    if ref.lower().startswith("media/"):
+        candidates.append(Path(parsed_dir) / ref[len("media/"):])
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def build_stem_image_digests(
+    students: list[Mapping[str, Any]] | None,
+    parsed_dir: Path | None,
+    *,
+    min_shared: int | None = None,
+) -> set[str]:
+    """题干配图摘要集合：空白卷同图 ∪ 跨考生共享的答卷文档插图。
+
+    题干配图来自试卷模板——同一张图会原样出现在多名考生的答卷文档里
+    （摘要相同）；考生自己贴/画的截图摘要唯一。同一摘要出现达到共享
+    阈值（默认 2 名考生）即判为题目配图；空白卷里能比对上的图一并计入。
+    供归属档案（answer_files 的图片条目）与评阅视觉证据共用同一套判定，
+    保证“答案结果文件”与取证/视觉判分都不混入题干配图。
+    """
+    stem: set[str] = set()
+    if parsed_dir is None or not Path(parsed_dir).is_dir():
+        return stem
+    parsed_dir = Path(parsed_dir)
+    blank_dir = parsed_dir / "media" / "blank_paper"
+    if blank_dir.is_dir():
+        for image_path in blank_dir.iterdir():
+            if not image_path.is_file() or image_path.suffix.lower() not in _IMAGE_DIGEST_SUFFIXES:
+                continue
+            try:
+                stem.add(hashlib.md5(image_path.read_bytes()).hexdigest())
+            except OSError:
+                continue
+
+    digest_counter: Counter = Counter()
+    for node, ref in _iter_document_image_refs(students):
+        image_path = resolve_student_image_path(parsed_dir, ref)
+        if image_path is None or image_path.suffix.lower() not in _IMAGE_DIGEST_SUFFIXES:
+            continue
+        try:
+            digest_counter[hashlib.md5(image_path.read_bytes()).hexdigest()] += 1
+        except OSError:
+            continue
+
+    # 共享阈值默认 2：同一张题干图会出现在全部考生的答卷文档里；而考生
+    # 自己贴/画的截图字节各不相同。唯一会误伤的场景是多名考生粘贴了完全
+    # 相同的素材图片（罕见，且与题干同图相比证据价值本就弱）。
+    threshold = min_shared if min_shared is not None else 2
+    for digest, count in digest_counter.items():
+        if count >= threshold:
+            stem.add(digest)
+    return stem
+
+
+def _iter_document_image_refs(students: list[Mapping[str, Any]]):
+    """遍历全部考生题目节点（大题与小题）的插图引用。"""
+    for student in students or []:
+        result = student.get("result") if isinstance(student, Mapping) else None
+        for major in result or []:
+            if not isinstance(major, Mapping):
+                continue
+            subs = major.get("sub_question")
+            nodes = subs if isinstance(subs, list) and subs else [major]
+            for node in nodes:
+                if not isinstance(node, Mapping):
+                    continue
+                for ref in node.get("images") or []:
+                    yield node, str(ref or "").strip()

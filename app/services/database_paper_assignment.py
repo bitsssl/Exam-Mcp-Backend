@@ -74,6 +74,11 @@ def build_database_assignment_result(students: list[Mapping[str, Any]] | None) -
     2. 考生级散文件按“文件名在题干中唯一命中”对位；
     3. 仍未命中的（环境附件/素材）留在 unassignedFiles，不挂到任何题目。
 
+    答卷文档插图（关系图、界面截图）**不进归属档案**：插图已在作答文本的
+    占位符（----media/...----（题目配图/考生截图））里随题展示，评阅视觉
+    证据由 build_grading_context 直接从题节点 images 提供——“答案结果文
+    件”只列 KS 散文件等真实交付物，图片不再重复成行。
+
     同时生成 questionContents（每题考生作答内容）：数据库卷的作答文本
     已在解析阶段从答卷文档按题拆好（students.json 逐题 answer），这里
     原样挂进归属档案，供答案抽取报告/详情页按题展示——不再依赖 11 系
@@ -111,26 +116,10 @@ def build_database_assignment_result(students: list[Mapping[str, Any]] | None) -
                     file_item["questionCode"] = question_no
                     grouped[question_no].append(file_item)
                     assigned_paths.add(file_item["relativePath"])
-                # 答卷文档里按题切出的插图（关系图、界面截图等）也是该题作答：
-                # 以图片路径作为文件条目并入，图片题（如 2.2 关系图）的
-                # “答案结果文件”因此能看到考生的图片路径。relativePath 带
-                # parsed/ 前缀（图片相对解析产物目录存放），评分服务按
-                # media_path 向上推断数据集根后即可定位真实文件
-                for image in question.get("images") or []:
-                    image_ref = str(image or "").strip().replace("\\", "/")
-                    if not image_ref or "blank_paper/" in image_ref.lower():
-                        continue
-                    grouped[question_no].append({
-                        "relativePath": f"parsed/{image_ref}",
-                        "fileName": image_ref,
-                        "fileType": "图片",
-                        "questionCode": question_no,
-                        "reason": f"文件为答卷文档插图，归属到 {question_no}",
-                        "isEmpty": False,
-                        "status": "OK",
-                        "abnormalTypes": [],
-                    })
-                    assigned_paths.add(f"parsed/{image_ref}")
+                # 答卷文档插图不进归属档案：插图位置已记录在作答文本的
+                # 占位符（----media/...----（题目配图/考生截图））里随题展示，
+                # 评阅视觉证据由 build_grading_context 从题节点 images 直接
+                # 提供；“答案结果文件”只列真实交付的散文件。
 
         # 考生级散文件：tctest/ 等环境附件整目录跳过；其余 KS 内文件
         # 按“题干点名唯一命中”挂题，未命中的留在 unassignedFiles
