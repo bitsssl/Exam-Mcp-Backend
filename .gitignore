@@ -8,3 +8,4 @@ log/
 dist/
 media/
 tmp-test-parse/
+*.stackdump
