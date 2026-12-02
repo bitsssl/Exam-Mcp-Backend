@@ -21,6 +21,11 @@ from app.services.assignment_strategies import build_stem_image_digests
 from app.services.candidate_assignment_context import build_assignment_files
 from app.services.candidate_assignment_store import get_candidate_assignment
 
+# 例外题：考生可能把答案直接写在配图上（如 1.2 E-R 图题，考生在配图上
+# 标注答案），这些题的“题目配图”按考生作答对待，一并传给评分服务；
+# 其余题目的题目配图不进视觉证据
+ANSWER_ON_IMAGE_QUESTION_NOS = {"1.2"}
+
 
 def _norm(value: Any) -> str:
     return str(value or "").strip().replace("\\", "/")
@@ -98,6 +103,14 @@ def _load_candidate_assignment(package: Any, student_no: str) -> dict[str, Any] 
     return value if isinstance(value, dict) else None
 
 
+_SKIP_SCAN_DIR_NAMES = {
+    "ks", "adobe premiere pro auto-save", "recoveryprojects",
+    "adobe premiere pro audio previews", "adobe premiere pro video previews",
+    "media cache", "media cache files", "library", "temp", "obj", "bin",
+    "node_modules", ".git", ".vs", ".venv", "venv", "__pycache__",
+}
+
+
 def _find_student_folder(package: Any, student_no: str, base_dir: Path | str | None = None) -> Path | None:
     if not package or not getattr(package, "parsed_storage_path", None):
         return None
@@ -109,16 +122,57 @@ def _find_student_folder(package: Any, student_no: str, base_dir: Path | str | N
     wanted = _norm(student_no)
     if not input_root.is_dir() or not wanted:
         return None
-    candidates = []
-    for path in input_root.rglob(wanted):
-        if path.is_dir():
-            candidates.append(path)
-    for candidate in candidates:
-        ks = candidate / "KS"
-        if ks.is_dir():
-            return ks
-        if any(candidate.iterdir()):
-            return candidate
+
+    def _pick_folder(candidate: Path) -> Path | None:
+        try:
+            if not candidate.is_dir():
+                return None
+            ks = candidate / "KS"
+            if ks.is_dir():
+                return ks
+            if any(candidate.iterdir()):
+                return candidate
+        except OSError:
+            return None
+        return None
+
+    # 优先 O(1) 浅层探测：input/<学号> 与 input/<批次目录>/<学号>（如 input/33A1/45938），
+    # 绝不整树 rglob 钻进其他考生的 Premiere Auto-Save / Unity 深层目录触发 Windows 260 字符 [WinError 3]。
+    direct = _pick_folder(input_root / wanted)
+    if direct is not None:
+        return direct
+    try:
+        top_children = sorted(input_root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        top_children = []
+    for child in top_children:
+        try:
+            if not child.is_dir():
+                continue
+        except OSError:
+            continue
+        found = _pick_folder(child / wanted)
+        if found is not None:
+            return found
+
+    # 兜底：安全遍历（限深度 4、忽略 OSError、跳过考生内部 KS 与自动存档目录）
+    for current, directories, _ in os.walk(input_root, onerror=lambda _err: None):
+        current_path = Path(current)
+        try:
+            depth = len(current_path.relative_to(input_root).parts)
+        except ValueError:
+            depth = 0
+        if wanted in directories:
+            found = _pick_folder(current_path / wanted)
+            if found is not None:
+                return found
+        if depth >= 4:
+            directories[:] = []
+            continue
+        directories[:] = [
+            name for name in directories
+            if not name.startswith(".") and name.lower() not in _SKIP_SCAN_DIR_NAMES
+        ]
     return None
 
 
@@ -287,12 +341,24 @@ def create_legacy_answer_workspace(
             shutil.rmtree(workspace, ignore_errors=True)
             return None
         source_root = source.resolve()
-        for current, directories, files in os.walk(source_root):
+        for current, directories, files in os.walk(source_root, onerror=lambda _err: None):
             current_path = Path(current)
             relative = current_path.relative_to(source_root)
             target_dir = workspace / relative
-            target_dir.mkdir(parents=True, exist_ok=True)
-            directories[:] = [name for name in directories if not name.startswith(".")]
+            try:
+                target_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                directories[:] = []
+                continue
+            directories[:] = [
+                name for name in directories
+                if not name.startswith(".")
+                and name.lower() not in {
+                    "adobe premiere pro auto-save", "recoveryprojects",
+                    "adobe premiere pro audio previews", "adobe premiere pro video previews",
+                    "media cache", "media cache files", "node_modules", ".venv", "venv",
+                }
+            ]
             for name in files:
                 source_file = current_path / name
                 target_file = target_dir / name
@@ -331,12 +397,17 @@ def _stem_image_digests_for(package_root: Path | None,
 
 def _is_stem_image(path_value: str, package_root: Path | None,
                    stem_digests: set[str],
-                   image_roles: Mapping[str, Any] | None = None) -> bool:
+                   image_roles: Mapping[str, Any] | None = None,
+                   allow_answer_on_image: bool = False) -> bool:
     """题目配图判定：题节点 image_roles 优先（新解析数据），其余按
-    空白卷/跨考生共享摘要比对（stem_digests 已含两类信号）。
+    空白卷/跨考生共享摘要比对——题目配图不进取证/视觉判分证据。
 
     image_roles 的键是题节点里的相对引用（media/<学号>_KS/imageN.png），
     判定时拿到的可能是绝对路径——按“路径以角色键结尾”匹配。
+
+    allow_answer_on_image：例外题开关（如 1.2 E-R 图题，考生可能把答案
+    直接画/标在配图上）——开启后角色为“题目配图”的插图按考生作答对待，
+    不再判定为题目配图。
     """
     if not path_value:
         return False
@@ -347,25 +418,11 @@ def _is_stem_image(path_value: str, package_root: Path | None,
             if not norm_key or role not in ("题目配图", "考生截图"):
                 continue
             if ref == norm_key or ref.endswith("/" + norm_key):
+                if role == "题目配图" and allow_answer_on_image:
+                    return False
                 return role == "题目配图"
     if not stem_digests:
         return False
-    candidates = [Path(ref)]
-    if package_root is not None:
-        candidates.append(package_root / ref)
-        parsed_ref = package_root / "parsed" / ref
-        candidates.append(parsed_ref)
-        if ref.lower().startswith("media/"):
-            candidates.append(parsed_ref.parent / ref[len("media/"):])
-    for candidate in candidates:
-        if candidate.is_file():
-            try:
-                return hashlib.md5(candidate.read_bytes()).hexdigest() in stem_digests
-            except OSError:
-                return False
-    return False
-
-
 def build_grading_context(
     package: Any,
     student_no: str,
@@ -404,6 +461,16 @@ def build_grading_context(
     # 题干配图/考生截图判定材料：题节点 image_roles（新解析数据）优先，
     # 旧数据按空白卷图片摘要比对——题目配图不进取证/视觉判分证据
     stem_image_digests = _stem_image_digests_for(package_root, package.parsed_students if package else None)
+    # 例外题：考生可能把答案直接写在配图上（如 1.2 E-R 图题，考生在配图
+    # 上标注答案），这些题的“题目配图”按考生作答对待，一并传给评分服务；
+    # 其余题目的题目配图不进视觉证据
+    normalized_question_no = str(question_no or "").strip()
+    allow_answer_on_image = any(
+        normalized_question_no == exception
+        or normalized_question_no.startswith(exception + ".")
+        or exception.startswith(normalized_question_no + ".")
+        for exception in ANSWER_ON_IMAGE_QUESTION_NOS
+    )
     node_image_roles = target.get("image_roles") if isinstance(target, dict) else None
     candidate_assignment = _load_candidate_assignment(package, student_no)
     candidate_assignment_codes: list[str] = []
@@ -467,19 +534,53 @@ def build_grading_context(
             images = [
                 item["path"] for item in files
                 if str(item.get("mime_type") or "").startswith("image/")
-                and not _is_stem_image(str(item["path"]), package_root, stem_image_digests, node_image_roles)
+                and not _is_stem_image(str(item["path"]), package_root, stem_image_digests, node_image_roles, allow_answer_on_image=allow_answer_on_image)
             ]
         else:
             files.extend(_candidate_image_entries())
             images = [
                 item["path"] for item in files
                 if str(item.get("mime_type") or "").startswith("image/")
-                and not _is_stem_image(str(item["path"]), package_root, stem_image_digests, node_image_roles)
+                and not _is_stem_image(str(item["path"]), package_root, stem_image_digests, node_image_roles, allow_answer_on_image=allow_answer_on_image)
             ]
 
     answer_text = ""
     if target:
         answer_text = str(target.get("answer") or target.get("text") or target.get("student_answer") or "").strip()
+
+    # 数据库第二大题 2.1（建库建表）取证链路：数据库文件(2.1) → 建表脚本/截图(2.3) → 备份文件(2.5)。
+    # 当考生为数据库卷（第二大题含 2.3 / 2.5 小题）且当前评 2.1 时，
+    # 自动补充 2.3 的作答文本（建表 SQL 脚本）与 2.3/2.5 的归属文件（如 AnswerBAK.dmp / AnswerBAK.accdb），
+    # 保证 2.1 单题派发时模块 29 能完整执行「数据库文件 → 2.3 答案 → 2.5 备份」三层取证。
+    if normalized_question_no == "2.1" and student:
+        sibling_nodes = {
+            _question_no(qno): item
+            for qno, item, _major in _iter_questions(student)
+        }
+        has_db_topic2_siblings = "2.3" in sibling_nodes or "2.5" in sibling_nodes
+        if has_db_topic2_siblings:
+            if not answer_text:
+                sib_23 = sibling_nodes.get("2.3")
+                if isinstance(sib_23, dict):
+                    answer_text = str(
+                        sib_23.get("answer") or sib_23.get("text") or sib_23.get("student_answer") or ""
+                    ).strip()
+            if candidate_assignment and package_root and package_root.is_dir():
+                existing_file_paths = {str(item.get("path") or "") for item in files}
+                for sibling_no in ("2.3", "2.5"):
+                    sib_files, _ = build_assignment_files(
+                        candidate_assignment,
+                        student_no=student_no,
+                        question_no=sibling_no,
+                        question_text="",
+                        package_root=package_root,
+                    )
+                    for sib_item in sib_files:
+                        sib_path = str(sib_item.get("path") or "")
+                        if sib_path and sib_path not in existing_file_paths:
+                            files.append(sib_item)
+                            existing_file_paths.add(sib_path)
+
     primary = files[0]["path"] if files else (images[0] if images else "")
     student_folder = _find_student_folder(package, student_no, base_dir=base_dir)
     automatic_visual = assemble_visual_scoring_config(
@@ -557,7 +658,7 @@ def build_grading_context(
             if "blank_paper/" in _norm(image).lower():
                 continue
             path = _safe_image_path(package_root, image) if package_root else None
-            if path and not _is_stem_image(str(path), package_root, stem_image_digests, map_item_roles):
+            if path and not _is_stem_image(str(path), package_root, stem_image_digests, map_item_roles, allow_answer_on_image=allow_answer_on_image):
                 doc_images.append(str(path))
         if doc_images:
             existing = question_images_map.setdefault(map_qno, [])
@@ -565,12 +666,29 @@ def build_grading_context(
                 if image_path not in existing:
                     existing.append(image_path)
     question_images_map[str(question_no or "")] = list(images or [])
+    # 按类型分键（模块 29 约定）：2.4/2.5 的“有文件即给分”链路读取
+    # excel_answers/database_answers 清单。平铺列表会被模块全部归入
+    # database 类，Excel 类恒为空 → 2.4/2.5 误判 0 分。
+    excel_answer_entries: list[dict[str, Any]] = []
+    database_answer_entries: list[dict[str, Any]] = []
+    for item in files:
+        if str(item.get("extension") or "").lower() in {".xlsx", ".xls"}:
+            excel_answer_entries.append(item)
+        else:
+            database_answer_entries.append(item)
     context = {
         "answer_text": answer_text or file_text,
         "student_answer": answer_text or file_text,
         "student_sql": answer_text or file_text,
         "answer_files": files,
-        "answer_files_json": json.dumps(files, ensure_ascii=False),
+        "answer_files_json": json.dumps(
+            {
+                "excel_answers": excel_answer_entries,
+                "database_answers": database_answer_entries,
+                "files": files,
+            },
+            ensure_ascii=False,
+        ),
         "answer_file_paths": [item["path"] for item in files],
         "answer_file_paths_json": json.dumps([item["path"] for item in files], ensure_ascii=False),
         "answer_file_types": [item["extension"] for item in files],

@@ -337,7 +337,11 @@ def persist_candidate_assignments(
         if assignment_source == MCP_STRATEGY and (student.get("isBlank") or str(student.get("status") or "").upper() == "BLANK"):
             continue
         candidate_status = "success"
-        if overall_status == "failed" or student.get("status") == "ABNORMAL":
+        # 仅空文件（有文件提交但全部为空/无有效内容）单独成类，列表里
+        # 与“完成/空白试卷/部分异常/失败”并列展示
+        if str(student.get("status") or "").strip().upper() == "EMPTY_ONLY":
+            candidate_status = "empty_only"
+        elif overall_status == "failed" or student.get("status") == "ABNORMAL":
             candidate_status = "partial" if overall_status != "failed" else "failed"
         save_candidate_assignment(
             db,

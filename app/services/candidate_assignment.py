@@ -140,31 +140,42 @@ def build_candidate_assignment_result(
                 1 for item in student_files if item["status"] == "ABNORMAL"
             )
         student["status"] = "ABNORMAL" if student["abnormalFileCount"] else student["status"]
-        # 空白考生也必须保留在归属结果中：可能是空的 KS 目录，也可能只
-        # 上传了 0 字节/无文本内容的文件。此类考生没有可评分文件，但教师
-        # 需要在折叠列表和报告中看到其学号及空白原因。
+        # 空白与“仅空文件”分开归类：空白=考生目录里没有任何作答文件；
+        # 仅空文件=有文件提交但全部为空/无有效内容（如 0 字节的 PSD）。
+        # isBlank 对两种情况都保持 true（下游空白统计口径不变），细分
+        # 类别由 status/emptyOnly 区分，教师能看出“没交”和“交了空文件”。
         student["isBlank"] = not student_files or all(
             bool(item.get("isEmpty")) for item in student_files
         )
+        student["emptyOnly"] = bool(student_files) and all(
+            bool(item.get("isEmpty")) for item in student_files
+        )
         if student["isBlank"]:
-            student["status"] = "BLANK"
+            student["status"] = "BLANK" if not student["emptyOnly"] else "EMPTY_ONLY"
             student["blankReason"] = (
                 "考生目录为空，未发现作答文件"
                 if not student_files
-                else "考生提交的文件均为空或无有效内容"
+                else "考生提交的文件均为空文件或无有效内容"
             )
-            if "空白试卷" not in student["flags"]:
-                student["flags"].append("空白试卷")
+            category_flag = "仅空文件" if student["emptyOnly"] else "空白试卷"
+            if category_flag not in student["flags"]:
+                student["flags"].append(category_flag)
 
         # 题目分组按规范题号（显示标签）聚合：Q2_PR/Q2_VIDEO 同属 Q2.1，
         # 合并为一组展示与匹配；单个文件的 questionCode 保留内部编码，
         # 人工复核与别名路由不受影响。
+        # 无法归属到具体题目的文件（UNKNOWN/UNKNOWN_IMAGE/UNKNOWN_XML）
+        # 只进 unassignedFiles：不再生成“未知归属”伪题目分组，避免报告
+        # 把同一文件在“未知归属”和“未归属”下重复列出两遍。
+        unknown_codes = {"UNKNOWN", "UNKNOWN_IMAGE", "UNKNOWN_XML"}
         by_label: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        label_codes: dict[str, set[str]] = defaultdict(set)
+        unassigned_files: list[dict[str, Any]] = []
         for item in student_files:
+            if item["questionCode"] in unknown_codes:
+                unassigned_files.append(item)
+                continue
             label = labels.get(item["questionCode"], item["questionCode"])
             by_label[label].append(item)
-            label_codes[label].add(item["questionCode"])
         for label in sorted(by_label):
             question_files = by_label[label]
             question = {
@@ -182,8 +193,7 @@ def build_candidate_assignment_result(
                 "files": question_files,
             }
             student["questions"].append(question)
-            if label_codes[label] & {"UNKNOWN", "UNKNOWN_IMAGE", "UNKNOWN_XML"}:
-                student["unassignedFiles"].extend(question_files)
+        student["unassignedFiles"] = unassigned_files
         students.append(student)
 
     abnormal_count = sum(item["abnormalFileCount"] for item in students)

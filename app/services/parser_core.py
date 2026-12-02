@@ -208,7 +208,9 @@ def classify_file(path: Path, root: Path, dw_roots):
     if ext in (".txt", ".docx") and ("创意" in name or "创意" in parent_str):
         return "Q4_1", "创意设计文案", "文件名/路径含“创意”的文本/文档，归 Q4.1", False
     if ext == ".txt" and "dreamweaver" in parent_str:
-        return "Q4_1", "DW目录文本素材", "dreamweaver 目录下的文本文件，归 Q4.1", False
+        # DW 站点目录内的 txt 是网页素材/脚本（如内容素材文本、动效 JS），
+        # 归属 Q2 DW；Q4.1 创意文案由上一条“创意”名称/路径规则优先命中
+        return "Q2_DW", "DW目录文本/脚本素材", "位于 dreamweaver 目录，归 Q2 DW", False
 
     text_head = ""
     if kind in ("XML", "GZIP", "HTML") or ext in (".xml", ".prproj", ".html", ".htm", ".sesx"):
@@ -218,8 +220,15 @@ def classify_file(path: Path, root: Path, dw_roots):
     if kind in ("PNG", "JPEG", "PSD", "GIF", "WEBP"):
         size = get_image_size(path, kind)
 
-    if "dreamweaver" in parent_str and kind in ("PNG", "JPEG", "PSD", "GIF", "WEBP"):
-        return "Q2_DW", f"DW站点素材 {kind}", "位于 dreamweaver 目录，归 Q2 DW", False
+    if "dreamweaver" in parent_str:
+        if kind == "HTML" or kind == "HTML?" or ext in WEB_EXTS:
+            return "Q2_DW", "DW/网页文件", "网页文件归 Q2 DW；命中全局优先 dreamweaver 目录", False
+        if kind in ("PNG", "JPEG", "PSD", "GIF", "WEBP"):
+            return "Q2_DW", f"DW站点素材 {kind}", "位于 dreamweaver 目录，归 Q2 DW", False
+        if kind == "VIDEO" or kind == "VIDEO?" or ext in VIDEO_EXTS:
+            return "Q2_DW", "DW站点视频素材", "位于 dreamweaver 目录，归 Q2 DW", False
+        if ext != ".prproj":
+            return "Q2_DW", f"DW站点素材 {kind}", "位于 dreamweaver 目录，归 Q2 DW", False
     if kind == "VIDEO" or kind == "VIDEO?" or ext in VIDEO_EXTS:
         return "Q2_VIDEO", "视频文件", "视频文件归 Q2；若该考生无 PR/DW 工程，按仅成片转人工", True
 

@@ -7,6 +7,7 @@ Word 转换后的文本答案和兼容旧试卷包。这里不重新猜测文件
 from __future__ import annotations
 
 import mimetypes
+import os
 import re
 from pathlib import Path
 from typing import Any, Mapping
@@ -57,17 +58,44 @@ def _find_file(package_root: Path, relative_path: str) -> Path | None:
         if candidate.is_file():
             return candidate.resolve()
 
-    # MCP 可能从 input/<试卷前缀> 目录开始输出相对路径，兼容该布局。
+    # MCP 可能从 input/<试卷前缀> 目录开始输出相对路径（如 input/33A1/45938/KS/…），
+    # 优先 O(1) 探测 input 的一级子目录，避免整树 rglob 触发 Windows 260 字符 [WinError 3]。
+    input_root = package_root / "input"
+    if input_root.is_dir():
+        try:
+            for child in input_root.iterdir():
+                if not child.is_dir():
+                    continue
+                direct = child / relative
+                try:
+                    if direct.is_file():
+                        return direct.resolve()
+                except OSError:
+                    continue
+        except OSError:
+            pass
+
     filename = Path(relative).name
-    try:
-        for candidate in (package_root / "input").rglob(filename):
-            if not candidate.is_file():
+    skip_dirs = {
+        "adobe premiere pro auto-save", "recoveryprojects",
+        "adobe premiere pro audio previews", "adobe premiere pro video previews",
+        "media cache", "media cache files", "node_modules", ".git", ".venv", "venv",
+    }
+    if input_root.is_dir():
+        for current, directories, filenames in os.walk(input_root, onerror=lambda _err: None):
+            directories[:] = [
+                name for name in directories
+                if not name.startswith(".") and name.lower() not in skip_dirs
+            ]
+            if filename not in filenames:
                 continue
-            candidate_text = candidate.relative_to(package_root / "input").as_posix()
-            if candidate_text.endswith(relative) or candidate_text.endswith("/" + relative):
-                return candidate.resolve()
-    except OSError:
-        return None
+            candidate = Path(current) / filename
+            try:
+                candidate_text = candidate.relative_to(input_root).as_posix()
+                if candidate_text.endswith(relative) or candidate_text.endswith("/" + relative):
+                    return candidate.resolve()
+            except OSError:
+                continue
     return None
 
 

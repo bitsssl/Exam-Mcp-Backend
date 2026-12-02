@@ -198,7 +198,9 @@ def _iter_batches(iterable, batch_size=ZIP_MEMBER_BATCH_SIZE):
 
 
 async def _save_upload_file_stream(upload_file, save_path: Path):
-    with save_path.open("wb") as target:
+    # Windows 260 字符路径限制：媒体类考试包自带深层自动存档（如 Adobe
+    # Premiere Pro Auto-Save 的 .prproj 工程文件），超长路径加 \\?\ 前缀后可正常写入
+    with open(_windows_long_path(save_path), "wb") as target:
         while True:
             chunk = await upload_file.read(UPLOAD_FILE_CHUNK_SIZE)
             if not chunk:
@@ -1641,38 +1643,69 @@ def _attach_parent_comment(sub_result, parent_result, question_no=None):
     if not isinstance(sub_result, dict):
         return sub_result
     existing = _extract_result_comment(sub_result)
-    if existing and not _is_fraction_only_comment(existing):
-        return sub_result
+    has_sub_comment = bool(existing and not _is_fraction_only_comment(existing))
     if isinstance(parent_result, dict):
         target_no = str(question_no or "").strip()
-        parent_deductions = [
-            d for d in (parent_result.get("deductions") or [])
-            if isinstance(d, dict)
-        ]
-        # 编排类信封（模块29等）的扣分项带 item 字段（"2.1"/"2.2"）：按小题
-        # 过滤扣分项重建评语——2.1 的扣分不串到 2.2；本题没有扣分项（满分）
-        # 评语即为空（评语只列扣分项）。扣分项无 item 标记的旧信封沿用整段
-        # 评语复制（再按前缀拆分兼容）。
-        marked_deductions = [d for d in parent_deductions if str(d.get("item") or "").strip()]
-        item_deductions = [
-            d for d in parent_deductions
-            if str(d.get("item") or "").strip() == target_no
-        ] if target_no else []
-        if marked_deductions:
-            sub_comment = "\n".join(
-                reason for d in item_deductions
-                if (reason := str(d.get("reason") or "").strip())
-            )
-            if sub_comment:
-                sub_result["comment"] = sub_comment
-        else:
-            parent_comment = _extract_result_comment(parent_result)
-            if parent_comment and not _is_fraction_only_comment(parent_comment):
-                # 整题评语按小题题号前缀拆分：4.1 的扣分评语只挂 4.1，
-                # 4.2 满分无扣分行时不挂评语（评语只列扣分项）
-                filtered_comment = _filter_comment_for_question(parent_comment, question_no)
-                if filtered_comment:
-                    sub_result["comment"] = filtered_comment
+        if not has_sub_comment:
+            raw_parent_deductions = parent_result.get("deductions")
+            if not raw_parent_deductions and isinstance(parent_result.get("forensics"), dict):
+                # 数媒创意设计（模块36）等编排信封把按题标注的 deductions 放在 forensics.deductions 下
+                raw_parent_deductions = parent_result["forensics"].get("deductions")
+            parent_deductions = [
+                d for d in (raw_parent_deductions or [])
+                if isinstance(d, dict)
+            ]
+            # 编排类信封（模块29/36等）的扣分项带 question_no 或 item 字段（"2.1"/"4.2"），
+            # 单题简答信封（模块12）的扣分项与 sub_result 同用 "Q1" 标记：同时按小题题号与
+            # sub_result["item"] 匹配；个别扣分项漏写题号字段时，从 reason 开头的题号前缀
+            # （如 "2.1 未能取证…"）推断归属，避免某道小题的扣分评语串到另一道小题。
+            def _deduction_item_key(deduction: dict) -> str:
+                explicit_qno = str(deduction.get("question_no") or "").strip()
+                if explicit_qno:
+                    return _normalize_result_question_no(explicit_qno)
+                explicit = str(deduction.get("item") or "").strip()
+                if explicit:
+                    return explicit
+                reason_text = str(deduction.get("reason") or "").strip()
+                prefix_match = re.match(r"^(?:Q)?(\d+\.\d+)(?=[\s:：，,、]|$)", reason_text, flags=re.IGNORECASE)
+                return prefix_match.group(1) if prefix_match else ""
+
+            def _format_deduction_line(deduction: dict) -> str:
+                reason = str(deduction.get("reason") or "").strip()
+                if not reason:
+                    return ""
+                deduct_val = deduction.get("deduct")
+                if deduct_val is not None and "扣" not in reason:
+                    try:
+                        num = float(deduct_val)
+                        if num > 0:
+                            return f"{reason}：扣{num:g}分"
+                    except (TypeError, ValueError):
+                        pass
+                return reason
+
+            sub_item_key = str(sub_result.get("item") or "").strip()
+            allowed_item_keys = {key for key in (target_no, sub_item_key) if key}
+            marked_deductions = [d for d in parent_deductions if _deduction_item_key(d)]
+            item_deductions = [
+                d for d in parent_deductions
+                if _deduction_item_key(d) in allowed_item_keys
+            ] if allowed_item_keys else []
+            if marked_deductions:
+                sub_comment = "\n".join(
+                    line for d in item_deductions
+                    if (line := _format_deduction_line(d))
+                )
+                if sub_comment:
+                    sub_result["comment"] = sub_comment
+            else:
+                parent_comment = _extract_result_comment(parent_result)
+                if parent_comment and not _is_fraction_only_comment(parent_comment):
+                    # 整题评语按小题题号前缀拆分：4.1 的扣分评语只挂 4.1，
+                    # 4.2 满分无扣分行时不挂评语（评语只列扣分项）
+                    filtered_comment = _filter_comment_for_question(parent_comment, question_no)
+                    if filtered_comment:
+                        sub_result["comment"] = filtered_comment
         review = str(parent_result.get("review_summary") or "").strip()
         if not review and isinstance(parent_result.get("needs_review"), list):
             # 编排类信封（模块29等）的复核条目在 needs_review 列表里
@@ -2271,6 +2304,9 @@ def _execute_evaluate_paper(
     grading_context = dict(grading_context or {})
     if module.id in {30, 32, 36, 37}:
         grading_context["handoff_module_id"] = module.id
+        # 模块36 v2.0.30 起移除固定主题，评分完全依赖平台下发的题面与评分标准；
+        # 不再设置 handoff_combined_creative（旧清空逻辑只适配 v2.0.29 及更早版本）。
+        grading_context.pop("handoff_combined_creative", None)
     if configured_api_key:
         os.environ["DASHSCOPE_API_KEY"] = configured_api_key
     code = _inject_max_score_prompt(code, question_text, answer_text, max_score, multi_service=multi_service)
@@ -2399,6 +2435,10 @@ def _call_grading_function(
     question_content, reference_answer, scoring_rubric = _split_grading_context(question_text)
     context = dict(grading_context) if isinstance(grading_context, dict) else {}
     handoff_module_id = context.get("handoff_module_id")
+    # 旧版创意设计服务（模块36 v2.0.29 及更早）内置固定主题，合并评 4.1+4.2 时
+    # 需要清空题面/评分标准避免旧题文本干扰；新版 v2.0.30 已移除固定主题，
+    # 依赖平台下发题面与评分标准生成视觉观察提示——旧清空逻辑已废弃（不再设置
+    # handoff_combined_creative，下面 values 里的清空分支仅为兼容旧调用保留）。
     combined_creative = bool(context.get("handoff_combined_creative"))
     configured_params = dict(mcp_params) if isinstance(mcp_params, dict) else {}
     reference_answer = str(context.get("reference_answer") or reference_answer)
@@ -2458,6 +2498,26 @@ def _call_grading_function(
     if handoff_module_id == 36 and directory_answer_path:
         effective_media_path = directory_answer_path
     if handoff_module_id == 32:
+        # 归属档案（exam_folder_parser）已确认本题 1.2 没有任何归属文件时，
+        # 绝不回退传整个考生 KS 目录——否则模块 32 会把 2.2 的 DWA01.png 或
+        # 4.2 的创意海报捞出来当 1.2 宽松评阅，导致未交题误得 10/25。
+        if (
+            context.get("candidate_assignment_source") == "exam_folder_parser"
+            and not primary_answer_file
+            and not (context.get("answer_files") or [])
+        ):
+            if legacy_workspace is not None:
+                shutil.rmtree(legacy_workspace, ignore_errors=True)
+            return {
+                "status": "success",
+                "score": 0.0,
+                "total_score": 0.0,
+                "max_score": max_score if max_score is not None else 25.0,
+                "grading_desc": "未提交本题答案文件，记0分",
+                "comment": "未提交本题答案文件，记0分",
+                "needs_review": 0,
+                "review_summary": "",
+            }
         effective_media_path = str(
             primary_answer_file or context.get("legacy_answer_folder")
             or effective_media_path
@@ -2485,7 +2545,10 @@ def _call_grading_function(
         # 纯文本 AI 评分服务的标签解析只认"字段："格式），仅作无显式答案时的兜底。
         "answer_text": answer_text or context.get("answer_text") or "",
         "student_answer": answer_text or context.get("student_answer") or "",
-        "student_sql": answer_text or context.get("student_sql") or context.get("answer_text") or "",
+        # 空作答兜底为 SQL 注释占位：模块 9 的 student_sql 是必填参数，自动
+        # 映射会把空字符串当成缺失参数直接报错；占位注释让服务正常给出
+        # “未作答 0 分”的评分结果
+        "student_sql": answer_text or context.get("student_sql") or context.get("answer_text") or "-- 考生未作答",
         "student_code": answer_text,
         "student_text": answer_text,
         "reference_answer": context.get("reference_answer") or reference_answer,
@@ -2512,8 +2575,14 @@ def _call_grading_function(
         "answer_folder_path": directory_answer_path,
         "folder_path": directory_answer_path,
         # 目录扫描型编排服务（模块29等）用 answer_folder 接收考生答案目录：
-        # 其内部按该目录逐级向上定位归属档案里的答卷文档插图
-        "answer_folder": directory_answer_path,
+        # 必须传入真实存在的考生目录（legacy_answer_folder / answer_folder），
+        # 不能传单文件路径（如 Answer.accdb / uav.xlsx）或空串（无附件小题
+        # 时会触发服务回退按 base_media_folder + 学号_KS 拼出不存在的路径）。
+        "answer_folder": str(
+            context.get("legacy_answer_folder")
+            or (answer_folder if answer_folder and os.path.isdir(str(answer_folder)) else "")
+            or (directory_answer_path if directory_answer_path and os.path.isdir(directory_answer_path) else "")
+        ),
         # 大题各小题的作答截图（题号 -> 绝对路径列表），供图片取证/存在性评分模块使用
         "answer_images_json": (
             context.get("answer_images_json")
@@ -2872,8 +2941,13 @@ def _zip_member_parts(member_name):
 # IDE/构建工具的产物目录：全是编译临时文件（如 VS 的 obj\Debug\Temporary
 # GeneratedFile_*.cs），既不是考生作答，层级又深——解压它们会触发 Windows
 # 260 字符路径限制导致整包解析失败，解压时直接跳过。
+# .venv/site-packages/__pycache__/.gradle 等运行时依赖目录同样跳过：低代码
+# 工程里的虚拟环境有数千个深层文件（超 260 字符路径），评分模块扫描全班
+# 目录时会碰到它们导致整卷评分失败。
 _ZIP_SKIP_DIR_SEGMENTS = {"obj", "bin", ".vs", "packages", "node_modules",
-                          "__macosx", ".git", ".idea"}
+                          "__macosx", ".git", ".idea", ".venv", "venv",
+                          "site-packages", "__pycache__", ".gradle",
+                          ".metadata", ".settings"}
 
 
 def _windows_long_path(path: Path) -> str:
@@ -6798,6 +6872,33 @@ async def get_local_package(request: Request):
     # 空白试卷，确保 package(subject_id, exam_id) 与题目结构严格对应。
     if not isinstance(result.get("blank_paper_json"), dict):
         result["blank_paper_json"] = _bound_exam_blank_paper_json(exam)
+    # 大包按需加载：parsed_students 是响应的大头（851 名考生可达 12MB）。
+    # 评阅页先取考生名册（students_meta=1，仅学号），当前评阅考生的完整
+    # 解析树再按 student_no=学号 逐个获取，避免一次性下发整包作答数据。
+    # 图片清单（答卷文档插图，可达数千条）同样按需裁剪：名册模式不携带，
+    # 单考生模式只保留该考生答卷文档的插图条目。
+    students_meta = str(request.query_params.get("students_meta") or "").strip().lower() in {"1", "true", "yes"}
+    requested_student_no = str(request.query_params.get("student_no") or "").strip()
+    parsed_students_value = result.get("parsed_students")
+    if isinstance(parsed_students_value, list) and (students_meta or requested_student_no):
+        image_manifest_value = result.get("parsed_image_manifest")
+        if requested_student_no:
+            result["parsed_students"] = [
+                item for item in parsed_students_value
+                if isinstance(item, dict) and str(item.get("id") or item.get("studentId") or item.get("student_no") or "").strip() == requested_student_no
+            ]
+            if isinstance(image_manifest_value, list):
+                result["parsed_image_manifest"] = [
+                    item for item in image_manifest_value
+                    if isinstance(item, dict) and requested_student_no in json.dumps(item, ensure_ascii=False)
+                ]
+        else:
+            result["parsed_students"] = [
+                {"id": str(item.get("id") or item.get("studentId") or item.get("student_no") or "").strip()}
+                for item in parsed_students_value
+                if isinstance(item, dict)
+            ]
+            result["parsed_image_manifest"] = []
     return success_response(result)
 
 
@@ -6964,6 +7065,12 @@ async def get_local_package_results_data(request: Request):
         elif requested_student_no:
             # 即使旧试卷包没有 parsed_students/归属报告，只要正式评分记录存在，
             # 详情页也必须能打开该考生并读取评分记录。
+            mcp_logger.warning(
+                f"[结果数据诊断] 考生 {requested_student_no} 未命中解析数据: "
+                f"parsed_students={len(parsed_students) if isinstance(parsed_students, list) else '非列表'}, "
+                f"归属记录={len(assignment_records)} 条, "
+                f"归属档案命中={requested_student_no in assignment_student_json}"
+            )
             sample_student = {"student_no": requested_student_no, "answer_json": {}}
 
         record_columns = [
@@ -8119,7 +8226,8 @@ async def answer_uploads(request: Request):
                 if not relative.parts or relative.is_absolute() or ".." in relative.parts:
                     raise ValueError("试卷包包含无效文件路径")
                 target = root.joinpath(*relative.parts)
-                target.parent.mkdir(parents=True, exist_ok=True)
+                # Windows 260 字符路径限制：深层父目录同样加 \\?\ 前缀创建
+                Path(_windows_long_path(target.parent)).mkdir(parents=True, exist_ok=True)
                 await _save_upload_file_stream(upload, target)
             # 浏览器上传只会提交文件，不会把空目录作为 multipart 部分发送。
             # 额外保存目录清单，确保没有任何作答文件的考生目录在解析时
@@ -8178,7 +8286,7 @@ def run_parse_pipeline(payload: dict) -> dict:
             if {part.lower() for part in relative_dir.parts} & _ZIP_SKIP_DIR_SEGMENTS:
                 continue
             try:
-                (input_dir / relative_dir).mkdir(parents=True, exist_ok=True)
+                Path(_windows_long_path(input_dir / relative_dir)).mkdir(parents=True, exist_ok=True)
             except OSError:
                 continue
         for source in package_root.rglob("*"):
@@ -8203,14 +8311,14 @@ def run_parse_pipeline(payload: dict) -> dict:
                             continue
                         target = input_dir.joinpath(*safe_parts)
                         if member.is_dir():
-                            target.mkdir(parents=True, exist_ok=True)
+                            Path(_windows_long_path(target)).mkdir(parents=True, exist_ok=True)
                             continue
-                        target.parent.mkdir(parents=True, exist_ok=True)
+                        Path(_windows_long_path(target.parent)).mkdir(parents=True, exist_ok=True)
                         with archive.open(member) as source_stream, target.open("wb") as target_stream:
                             _copy_stream_in_chunks(source_stream, target_stream)
                 continue
             target = input_dir / relative
-            target.parent.mkdir(parents=True, exist_ok=True)
+            Path(_windows_long_path(target.parent)).mkdir(parents=True, exist_ok=True)
             # 长路径复制：超过 Windows 260 字符限制的文件（如深层工程文件）
             # 加 \\?\ 前缀后可正常复制；个别仍失败的文件跳过，不打崩整包
             try:
@@ -10252,8 +10360,48 @@ async def export_local_package_results_excel(request: Request):
                 "contents": contents_by_question,
             }
 
-        # 考生答案来源②：解析结构里的作答文本（biz_local_exam_package.parsed_students）
+        # 考生答案来源②：解析结构里的作答文本与插图（biz_local_exam_package.parsed_students）
+        # 同时记录小题级（"1.1"、"1.2"…）与大题级（"1"），避免多小题大题在
+        # 导出时把所有小题拼成一整段复用到每道小题的 answer 列；同时收集
+        # 各题的文档插图及角色标注（image_roles），供 images 列按纯路径输出。
         parsed_answer_texts: dict[str, dict[str, str]] = {}
+        parsed_sub_majors: dict[str, set[str]] = {}
+        parsed_question_images: dict[str, dict[str, tuple[list[str], dict[str, str]]]] = {}
+
+        def _collect_node_images(node: dict[str, Any]) -> tuple[list[str], dict[str, str]]:
+            raw_paths: list[str] = []
+            for img in node.get("images") or []:
+                if isinstance(img, str) and img.strip():
+                    raw_paths.append(img.strip())
+                elif isinstance(img, dict):
+                    val = str(img.get("relative_path") or img.get("path") or img.get("storage_path") or img.get("url") or img.get("name") or "").strip()
+                    if val:
+                        raw_paths.append(val)
+            raw_answer = str(node.get("answer") or "")
+            for match in re.finditer(r"----([^-\n]+)----", raw_answer):
+                token = match.group(1).strip()
+                if token:
+                    raw_paths.append(token)
+            deduped: list[str] = []
+            seen_lower: set[str] = set()
+            for item in raw_paths:
+                norm = re.sub(r"^image/?media/", "media/", item.replace("\\", "/"), flags=re.IGNORECASE).strip()
+                if not norm or "blank_paper/" in norm.lower():
+                    continue
+                low = norm.lower()
+                if low not in seen_lower:
+                    seen_lower.add(low)
+                    deduped.append(norm)
+            roles_raw = node.get("image_roles")
+            roles: dict[str, str] = {}
+            if isinstance(roles_raw, dict):
+                for rk, rv in roles_raw.items():
+                    norm_k = re.sub(r"^image/?media/", "media/", str(rk or "").replace("\\", "/"), flags=re.IGNORECASE).strip()
+                    role_v = str(rv or "").strip()
+                    if norm_k and role_v:
+                        roles[norm_k] = role_v
+            return deduped, roles
+
         for student in package.parsed_students or []:
             if not isinstance(student, dict):
                 continue
@@ -10261,20 +10409,54 @@ async def export_local_package_results_excel(request: Request):
             if not student_no:
                 continue
             per_question: dict[str, str] = {}
+            per_images: dict[str, tuple[list[str], dict[str, str]]] = {}
+            sub_majors: set[str] = set()
             for major_index, major in enumerate(student.get("result") or [], 1):
                 if not isinstance(major, dict):
                     continue
+                major_key = str(major_index)
                 subs = major.get("sub_question")
-                sub_items = subs if isinstance(subs, list) and subs else [major]
-                text = "\n".join(
-                    str(sub.get("answer") or "").strip()
-                    for sub in sub_items
-                    if isinstance(sub, dict) and str(sub.get("answer") or "").strip()
-                )
-                if text:
-                    per_question[str(major_index)] = text
+                if isinstance(subs, list) and subs:
+                    sub_majors.add(major_key)
+                    sub_texts: list[str] = []
+                    major_imgs: list[str] = []
+                    major_roles: dict[str, str] = {}
+                    for sub_index, sub in enumerate(subs, 1):
+                        if not isinstance(sub, dict):
+                            continue
+                        sub_key = f"{major_key}.{sub_index}"
+                        sub_text = str(sub.get("answer") or "").strip()
+                        if sub_text:
+                            per_question[sub_key] = sub_text
+                            sub_texts.append(sub_text)
+                        sub_imgs, sub_roles = _collect_node_images(sub)
+                        if sub_imgs:
+                            per_images[sub_key] = (sub_imgs, sub_roles)
+                            for p in sub_imgs:
+                                if p not in major_imgs:
+                                    major_imgs.append(p)
+                            major_roles.update(sub_roles)
+                    major_text = str(major.get("answer") or "").strip() or "\n".join(sub_texts)
+                    if major_text:
+                        per_question[major_key] = major_text
+                    own_imgs, own_roles = _collect_node_images(major)
+                    merged_imgs = list(dict.fromkeys(own_imgs + major_imgs))
+                    merged_roles = {**major_roles, **own_roles}
+                    if merged_imgs:
+                        per_images[major_key] = (merged_imgs, merged_roles)
+                else:
+                    text = str(major.get("answer") or "").strip()
+                    if text:
+                        per_question[major_key] = text
+                    own_imgs, own_roles = _collect_node_images(major)
+                    if own_imgs:
+                        per_images[major_key] = (own_imgs, own_roles)
             if per_question:
                 parsed_answer_texts[student_no] = per_question
+            if sub_majors:
+                parsed_sub_majors[student_no] = sub_majors
+            if per_images:
+                parsed_question_images[student_no] = per_images
 
     # 题干素材图识别：题干插图随答卷模板进入每名考生的解析图片（parsed/media/），
     # 跨考生完全相同的解析图视为题干图；考生收到的"素材"目录里的图片同理。
@@ -10297,12 +10479,32 @@ async def export_local_package_results_excel(request: Request):
             stem_image_hashes.update(
                 digest for digest, owners in owners_by_hash.items() if len(owners) >= 2
             )
-        for material_file in parsed_root.glob("input/**/素材/*"):
-            if material_file.is_file() and material_file.suffix.lower() in IMAGE_SUFFIXES:
-                try:
-                    stem_image_hashes.add(hashlib.md5(material_file.read_bytes()).hexdigest())
-                except OSError:
+        input_dir_for_materials = parsed_root / "input"
+        if input_dir_for_materials.is_dir():
+            skip_material_scan_dirs = {
+                "adobe premiere pro auto-save", "recoveryprojects",
+                "adobe premiere pro audio previews", "adobe premiere pro video previews",
+                "media cache", "media cache files", "library", "temp", "obj", "bin",
+                "node_modules", ".git", ".vs", ".venv", "venv", "__pycache__",
+            }
+            for current, directories, filenames in os.walk(input_dir_for_materials, onerror=lambda _err: None):
+                current_path = Path(current)
+                if current_path.name == "素材":
+                    for fname in filenames:
+                        material_file = current_path / fname
+                        if material_file.suffix.lower() not in IMAGE_SUFFIXES:
+                            continue
+                        try:
+                            if material_file.is_file():
+                                stem_image_hashes.add(hashlib.md5(material_file.read_bytes()).hexdigest())
+                        except OSError:
+                            continue
+                    directories[:] = []
                     continue
+                directories[:] = [
+                    name for name in directories
+                    if not name.startswith(".") and name.lower() not in skip_material_scan_dirs
+                ]
 
     # 同一（考生，题号）只保留最新一条：记录已按评阅时间倒序，首次出现即最新
     seen_questions: set[tuple[str, str]] = set()
@@ -10364,33 +10566,71 @@ async def export_local_package_results_excel(request: Request):
         rest = [f"{key}：{str(value).strip()}" for key, value in entries.items() if key not in fixed and str(value or "").strip()]
         return ordered + rest
 
-    def _candidate_answer(student_no: str, question_no: str) -> str:
-        """考生答案：优先答案文件名，其次按题挂靠的抽取字段，最后解析结构里的作答文本。"""
+    def _clean_export_answer_text(value: Any) -> str:
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        # answer 列只保留考生文本作答：剥离文档插图占位符及（题目配图/考生截图）标注，
+        # 考生提交的截图路径统一输出到 images 列。
+        text = re.sub(r"----[^-\n]+----\s*(?:（(?:题目配图|考生截图)）)?", "", text)
+        text = re.sub(r"（(?:题目配图|考生截图)）", "", text)
+        text = re.sub(r"[ \t]+\n", "\n", text)
+        text = re.sub(r"\n{3,}", "\n\n", text)
+        return text.strip()
+
+    def _candidate_answer(student_no: str, question_no: str, record_answer_text: Any = "") -> str:
+        """考生答案：优先答案文件名，其次按题挂靠的抽取字段/小题文本，最后解析结构里的对应小题文本。"""
         assignment = assignment_by_student.get(student_no) or {}
         files_by_question = assignment.get("files") or {}
         contents_by_question = assignment.get("contents") or {}
         texts = parsed_answer_texts.get(student_no) or {}
+        sub_majors = parsed_sub_majors.get(student_no) or set()
         major = question_no.split(".")[0]
+        is_sub_question = "." in question_no
+
         names = (
-        files_by_question.get(question_no)
-        or files_by_question.get(f"Q{question_no}")
-        or files_by_question.get(major)
-        or files_by_question.get(f"Q{major}")
-        or []
-    )
+            files_by_question.get(question_no)
+            or files_by_question.get(f"Q{question_no}")
+            or ([] if is_sub_question else (files_by_question.get(major) or files_by_question.get(f"Q{major}") or []))
+        )
         if names:
             return "；".join(names)
-        content = (
-        contents_by_question.get(question_no)
-        or contents_by_question.get(f"Q{question_no}")
-        or contents_by_question.get(major)
-        or contents_by_question.get(f"Q{major}")
-    )
+
+        # 按题号精确匹配归属抽取内容；仅当该大题未按小题拆分挂靠时才回退大题号（如 11A1 的 1.1 → 1）
+        has_dotted_content_for_major = any(
+            re.sub(r"^Q", "", str(key).strip().upper()).startswith(f"{major}.")
+            for key in contents_by_question.keys()
+        )
+        content = contents_by_question.get(question_no) or contents_by_question.get(f"Q{question_no}")
+        if not content and (not is_sub_question or not has_dotted_content_for_major):
+            content = contents_by_question.get(major) or contents_by_question.get(f"Q{major}")
         if content:
             fields_text = " || ".join(_ordered_answer_fields(content.get("fields") or {}))
             if fields_text:
                 return fields_text
-        return texts.get(question_no) or texts.get(f"Q{major}") or texts.get(major) or ""
+            content_answer_text = _clean_export_answer_text(content.get("answerText"))
+            if content_answer_text:
+                return content_answer_text
+
+        # 按小题精确匹配解析作答文本；已拆小题的大题不回退大题拼接文本，避免 1.1/1.2/1.3 整段复用
+        exact_text = _clean_export_answer_text(texts.get(question_no) or texts.get(f"Q{question_no}"))
+        if exact_text:
+            return exact_text
+        if not is_sub_question or major not in sub_majors:
+            major_text = _clean_export_answer_text(texts.get(f"Q{major}") or texts.get(major))
+            if major_text:
+                return major_text
+
+        # 兜底：若该大题归属了整题文件（如 33A Q3 仅挂在大题号下且小题无文本），再回退大题文件
+        if is_sub_question:
+            fallback_record_text = _clean_export_answer_text(record_answer_text)
+            if fallback_record_text:
+                return fallback_record_text
+            major_files = files_by_question.get(major) or files_by_question.get(f"Q{major}") or []
+            if major_files:
+                return "；".join(major_files)
+            return ""
+        return _clean_export_answer_text(record_answer_text)
 
     def _resolve_screenshot_path(record: BizLocalGradingRecord) -> Path | None:
         """定位评阅派发时上传的作答截图（temp_grading/{用户ID}/{考号}_KS/文件名）。"""
@@ -10414,9 +10654,71 @@ async def export_local_package_results_excel(request: Request):
                 return candidate
         return None
 
+    parsed_root_dir = (Path(settings.MCP_BASE_DIR) / parsed_storage) if parsed_storage else None
+
+    def _is_stem_parsed_image(image_path: str, image_roles: dict[str, str]) -> bool:
+        """判断解析文档中的插图是否为题干配图：优先用 image_roles，其次比对 stem_image_hashes。"""
+        norm = image_path.replace("\\", "/").strip()
+        if not norm or "blank_paper/" in norm.lower():
+            return True
+        for role_key, role_val in image_roles.items():
+            if norm == role_key or norm.endswith("/" + role_key):
+                return role_val != "考生截图"
+        if stem_image_hashes and parsed_root_dir is not None:
+            for candidate in (parsed_root_dir / "parsed" / norm, parsed_root_dir / norm):
+                if candidate.is_file():
+                    try:
+                        return hashlib.md5(candidate.read_bytes()).hexdigest() in stem_image_hashes
+                    except OSError:
+                        return False
+        return False
+
+    def _candidate_images(student_no: str, question_no: str, record: BizLocalGradingRecord) -> str:
+        """导出 images 列（纯路径文本，不内嵌图片）：优先该题解析出的考生截图路径，兜底 record.image_name。"""
+        student_imgs = parsed_question_images.get(student_no) or {}
+        sub_majors = parsed_sub_majors.get(student_no) or set()
+        major = question_no.split(".")[0]
+        is_sub_question = "." in question_no
+
+        entry = student_imgs.get(question_no) or student_imgs.get(f"Q{question_no}")
+        if not entry and (not is_sub_question or major not in sub_majors):
+            entry = student_imgs.get(f"Q{major}") or student_imgs.get(major)
+
+        paths: list[str] = []
+        if entry:
+            img_list, img_roles = entry
+            for img_path in img_list:
+                if not _is_stem_parsed_image(img_path, img_roles) and img_path not in paths:
+                    paths.append(img_path)
+            if paths:
+                return "；".join(paths)
+
+        # 兜底：没有解析插图清单时（如旧包单独上传的作答截图），若非题干图则输出路径/文件名
+        image_name = str(record.image_name or "").strip()
+        if not image_name:
+            return ""
+        # 如果本题已存在明确的 image_roles 标注且全部都是题目配图，不再用 record.image_name 回退
+        if entry:
+            _, img_roles = entry
+            if img_roles and all(
+                role_val != "考生截图"
+                for role_key, role_val in img_roles.items()
+                if role_key.endswith("/" + image_name) or role_key == image_name
+            ):
+                return ""
+        screenshot_path = _resolve_screenshot_path(record)
+        if screenshot_path:
+            try:
+                if hashlib.md5(screenshot_path.read_bytes()).hexdigest() in stem_image_hashes:
+                    return ""
+            except OSError:
+                pass
+        if "/" in image_name or "\\" in image_name:
+            return image_name.replace("\\", "/")
+        return f"media/{student_no}_KS/{image_name}" if student_no else image_name
+
     from openpyxl import Workbook
     from openpyxl.styles import Font
-    from openpyxl.drawing.image import Image as XLImage
 
     workbook = Workbook()
     worksheet = workbook.active
@@ -10428,10 +10730,8 @@ async def export_local_package_results_excel(request: Request):
     for cell in worksheet[1]:
         cell.font = Font(bold=True)
 
-    # 作答截图列：内嵌评阅派发时上传的作答区域截图（等比缩放到最高 120px），
-    # 文件缺失或 Pillow 解析失败时降级为文件名文本。
-    screenshot_max_height = 120
-    for row_index, record in enumerate(record_rows, 2):
+    # 作答截图列直接输出考生截图路径文本（不做图片可视化内嵌）
+    for record in record_rows:
         student_no = str(record.student_no or "")
         question_no = str(record.question_no or "")
         worksheet.append([
@@ -10441,41 +10741,16 @@ async def export_local_package_results_excel(request: Request):
             int(record.standard_version_no) if record.standard_version_no is not None else "",
             float(record.max_score) if record.max_score is not None else "",
             float(record.score) if record.score is not None else "",
-            _candidate_answer(student_no, question_no),
-            "",
+            _candidate_answer(student_no, question_no, record.answer_text),
+            _candidate_images(student_no, question_no, record),
             str(record.grading_desc or ""),
             int(getattr(record, "needs_review", 0) or 0),
             str(getattr(record, "review_summary", "") or ""),
             _format_time(record.graded_at),
             _format_time(record.updated_at),
         ])
-        screenshot_path = _resolve_screenshot_path(record)
-        is_stem_image = False
-        if screenshot_path:
-            try:
-                is_stem_image = (
-                    hashlib.md5(screenshot_path.read_bytes()).hexdigest() in stem_image_hashes
-                )
-            except OSError:
-                is_stem_image = False
-        if screenshot_path and not is_stem_image:
-            # 考生作答图片：内嵌进 Excel（等比缩放到最高 120px），解析失败时降级为文件名
-            try:
-                image = XLImage(str(screenshot_path))
-                original_height = image.height or 0
-                if original_height > screenshot_max_height:
-                    scale = screenshot_max_height / original_height
-                    image.height = screenshot_max_height
-                    image.width = max(1, int((image.width or 1) * scale))
-                worksheet.add_image(image, f"H{row_index}")
-                worksheet.row_dimensions[row_index].height = 90
-            except Exception:
-                worksheet.cell(row=row_index, column=8, value=str(record.image_name or ""))
-        elif not is_stem_image:
-            worksheet.cell(row=row_index, column=8, value=str(record.image_name or ""))
-        # 题干图（is_stem_image=True）：不是考生作答内容，该列留空
 
-    for column, width in (("A", 24), ("B", 10), ("C", 12), ("D", 14), ("E", 10), ("F", 10), ("G", 40), ("H", 16), ("I", 60), ("J", 12), ("K", 20), ("L", 20)):
+    for column, width in (("A", 24), ("B", 10), ("C", 12), ("D", 14), ("E", 10), ("F", 10), ("G", 40), ("H", 38), ("I", 60), ("J", 12), ("K", 24), ("L", 20), ("M", 20)):
         worksheet.column_dimensions[column].width = width
 
     buffer = io.BytesIO()
