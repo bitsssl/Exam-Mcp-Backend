@@ -24,6 +24,7 @@ from concurrent.futures.process import BrokenProcessPool
 from sqlalchemy import delete, func, inspect as sqlalchemy_inspect, or_, select, text, update
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.orm import defer
+from sqlalchemy.orm.attributes import flag_modified
 from starlette.responses import FileResponse, JSONResponse, StreamingResponse
 from starlette.requests import Request
 from starlette.routing import Route
@@ -4004,7 +4005,11 @@ def _set_formal_score_on_student_json(
         target_student["total_score"] = int(total) if total.is_integer() else round(total, 2)
 
     # 重新赋值而不是原地修改，确保 SQLAlchemy JSON 字段检测到变化。
+    # 注意：SQLAlchemy flush 时对 JSON 列按“值相等”比较新旧属性——分数
+    # 写的是共享的内层 dict（同一批对象），浅拷贝列表与原值相等，UPDATE
+    # 会被静默跳过（分数写回从未落库）。必须再 flag_modified 强制标记。
     local_package.parsed_students = list(students)
+    flag_modified(local_package, "parsed_students")
     answer_index = local_package.answer_index
     if isinstance(answer_index, list):
         updated_index = [dict(item) if isinstance(item, dict) else item for item in answer_index]
@@ -4013,6 +4018,7 @@ def _set_formal_score_on_student_json(
                 item["total_score"] = target_student.get("total_score", item.get("total_score"))
                 break
         local_package.answer_index = updated_index
+        flag_modified(local_package, "answer_index")
 
 
 def _question_no_from_label(value):
@@ -4105,9 +4111,22 @@ def _save_local_grading_record(db, *, user_id, subject_id, exam_id, local_packag
     # 信封只给 review_summary 没给 needs_review 时（两者同源），summary
     # 非空同样代表需人工复核，避免出现"有复核内容却 needs_review=0"的记录。
     review_text = ""
-    if isinstance(result, dict):
-        review_text = str(result.get("review_summary") or "").strip()
-    needs_review_signal = _extract_needs_review(result) or (review_text or None)
+    # 复核原因优先取服务信封顶层的 review_summary；小题提取失败的兜底结构
+    # 把大题原始信封放在 raw_major_result 里，此时复核信息在那一层——
+    # 只读顶层会把“服务返回了原因、落库后变空”的问题掩盖掉
+    review_source = result if isinstance(result, dict) else {}
+    if (
+        not str(review_source.get("review_summary") or "").strip()
+        and isinstance(review_source.get("raw_major_result"), dict)
+    ):
+        review_source = review_source["raw_major_result"]
+    if isinstance(review_source, dict):
+        review_text = str(review_source.get("review_summary") or "").strip()
+    needs_review_signal = (
+        _extract_needs_review(result)
+        or _extract_needs_review(review_source if isinstance(review_source, dict) else None)
+        or (review_text or None)
+    )
     if str(payload.get("grading_mode") or "").strip() == "manual_review":
         record.needs_manual = 0
         record.needs_review = 0
@@ -4134,6 +4153,16 @@ def _save_local_grading_record(db, *, user_id, subject_id, exam_id, local_packag
             review_text = ""
         review_text = str(review_text).strip()
     record.review_summary = _clip_long_text(review_text) or None
+    if not record.review_summary and record.needs_review:
+        # 复核标志为 1 却没有任何原因时不允许留空（导出 Excel 曾出现
+        # “需复核、原因为空”）：明确记录评分结果异常，附提取失败原因
+        # （如有），提示评阅老师人工处理
+        extract_hint = ""
+        if isinstance(result, dict) and result.get("extract_error"):
+            extract_hint = f"（{result.get('extract_error')}）"
+        record.review_summary = (
+            f"评分结果异常：服务未返回本题评分结果{extract_hint}，请人工复核"
+        )
     record.question_text = _clip_long_text(str(payload.get("question_text") or "").strip())
     record.answer_text = _clip_long_text(str(payload.get("answer_text") or "").strip())
     record.image_name = str(payload.get("image_name") or "").strip() or None
@@ -9538,14 +9567,14 @@ def _process_batch_grading_target(target: Any, index: int, ctx: dict[str, Any]) 
             for sub_question, standard_item in question_standard_items:
                 sub_no = str((sub_question or {}).get("question_no") or standard_item.question_no)
                 params = standard_item.mcp_params if isinstance(standard_item.mcp_params, dict) else {}
-                for key, value in params.items():
+                for param_key, value in params.items():
                     if value in (None, ""):
                         continue
-                    if key == "setup_sql":
+                    if param_key == "setup_sql":
                         if str(value).strip() not in setup_sql_parts:
                             setup_sql_parts.append(str(value).strip())
                     else:
-                        item_mcp_params.setdefault(key, value)
+                        item_mcp_params.setdefault(param_key, value)
                 reference = str(standard_item.reference_answer or "").strip()
                 rubric = str(standard_item.grading_criteria or "").strip()
                 if reference:
@@ -9653,48 +9682,118 @@ def _process_batch_grading_target(target: Any, index: int, ctx: dict[str, Any]) 
             # 总分和得分点明细，没有按小题的细分。此时不得把大题总分
             # 复制到每个小题（会导致小题分数相加、总分翻倍），
             # 只在大题层级保存一条记录，前端按大题分数展示。
+            # 例外：本大题实际由多道小题合并评阅（如数媒第四大题 4.1/4.2
+            # 共用模块36），且整题没有有效得分（考生未提交作品，服务返回
+            # 0 分“未找到本题答案”信封、无分项明细）时，按小题拆分保存，
+            # 每道小题一条 0 分记录——与其他考生的 4.1/4.2 结构一致，
+            # 导出 Excel 不再出现单个“4”格；整题有真实得分时仍保持
+            # 单条大题记录，避免小题分数相加翻倍。
             if (isinstance(result, dict) and result.get("status") in {"error", "manual"}) or (extracted_subs and not any(_has_sub_breakdown(item[1]) for item in extracted_subs)):
-                response_item = _build_grading_payload_response(
-                    key=key,
-                    question_label=question_label,
-                    student_no=student_no,
-                    service_uuid=service_uuid,
-                    image_name=image_name,
-                    question_text=question_text,
-                    answer_text=answer_text,
-                    max_score=max_score,
-                    result=result,
+                whole_score = _extract_result_score(result)
+                split_blank_whole = (
+                    bool(sub_questions)
+                    and isinstance(result, dict)
+                    and result.get("status") not in {"error", "manual"}
+                    and not whole_score
                 )
-                response_item["answer_file_names"] = list(target.get("answer_file_names") or [])
-                response_item["question_no"] = question_no
-                response_item["standard_id"] = standard_id
-                response_item["standard_version_no"] = standard_version_no
-                response_item["question_version_no"] = question_version_no
-                response_item["template_id"] = template_id
-                response_item["template_name"] = template_name
-                response_item["standard_label"] = standard_label
-                response_item["whole_question_result"] = True
-                if local_package and not is_trial:
-                    try:
-                        record = _save_batch_record(
-                            user_id=user_id,
-                            subject_id=subject_id_value,
-                            exam_id=exam_id_value,
-                            local_package=local_package,
-                            payload={
-                                **response_item,
-                                "mcp_service_id": str(service_uuid),
-                                "grading_mode": mode,
-                                "is_trial": is_trial,
-                            },
+                for split_sub in (sub_questions if split_blank_whole else [None]):
+                    if split_sub is None:
+                        item_key = key
+                        item_question_no = question_no
+                        item_question_label = question_label
+                        item_question_text = question_text
+                        item_answer_text = answer_text
+                        item_answer_files = list(target.get("answer_file_names") or [])
+                        item_max_score = max_score
+                        item_standard_id = standard_id
+                        item_standard_version_no = standard_version_no
+                        item_question_version_no = question_version_no
+                        item_template_id = template_id
+                        item_template_name = template_name
+                        item_standard_label = standard_label
+                        whole_result_row = True
+                    else:
+                        sub_question_no = str(split_sub.get("question_no") or "").strip() or question_no
+                        item_key = str(split_sub.get("key") or f"{key}__sub{sub_question_no}")
+                        item_question_no = sub_question_no
+                        item_question_label = str(split_sub.get("question_label") or sub_question_no or question_label).strip()
+                        item_question_text = str(split_sub.get("question_text") or question_text or "").strip()
+                        item_answer_text = str(split_sub.get("answer_text") or "").strip()
+                        item_answer_files = list(split_sub.get("answer_file_names") or target.get("answer_file_names") or [])
+                        item_max_score = _normalize_max_score(split_sub.get("max_score"))
+                        if item_max_score is None and max_score is not None:
+                            try:
+                                item_max_score = _normalize_max_score(round(float(max_score) / len(sub_questions), 2))
+                            except (TypeError, ValueError, ZeroDivisionError):
+                                item_max_score = max_score
+                        item_standard_id = _to_int_or_none(split_sub.get("standard_id")) or standard_id
+                        item_standard_version_no = _to_int_or_none(split_sub.get("standard_version_no")) or standard_version_no
+                        item_question_version_no = _to_int_or_none(split_sub.get("question_version_no")) or question_version_no
+                        sub_resolved_versions = _resolve_grading_version_metadata(
+                            db,
+                            user_id,
+                            subject_id_value,
+                            exam_id_value,
+                            item_standard_id,
+                            item_question_no,
                         )
-                        response_item["grading_record"] = _grading_record_to_dict(record)
-                    except Exception as save_exc:
-                        mcp_logger.error(f"保存试阅评分记录失败: key={key}, error={str(save_exc)}")
-                        response_item["save_error"] = f"保存评分记录失败: {str(save_exc)}"
-                elif save_lookup_message:
-                    response_item["save_error"] = save_lookup_message
-                results.append(response_item)
+                        if sub_resolved_versions:
+                            item_standard_version_no, resolved_sub_question_version_no = sub_resolved_versions
+                            if resolved_sub_question_version_no:
+                                item_question_version_no = resolved_sub_question_version_no
+                        item_standard_label = _resolved_standard_label(
+                            item_question_no,
+                            item_standard_version_no,
+                            item_question_version_no,
+                            str(split_sub.get("standard_label") or standard_label or "").strip(),
+                        )
+                        item_template_id = _to_int_or_none(split_sub.get("template_id")) or template_id
+                        item_template_name = str(split_sub.get("template_name") or template_name or "").strip()
+                        whole_result_row = False
+                    response_item = _build_grading_payload_response(
+                        key=item_key,
+                        question_label=item_question_label,
+                        student_no=student_no,
+                        service_uuid=service_uuid,
+                        image_name=image_name,
+                        question_text=item_question_text,
+                        answer_text=item_answer_text,
+                        max_score=item_max_score,
+                        result=result,
+                    )
+                    response_item["answer_file_names"] = item_answer_files
+                    response_item["question_no"] = item_question_no
+                    response_item["standard_id"] = item_standard_id
+                    response_item["standard_version_no"] = item_standard_version_no
+                    response_item["question_version_no"] = item_question_version_no
+                    response_item["template_id"] = item_template_id
+                    response_item["template_name"] = item_template_name
+                    response_item["standard_label"] = item_standard_label
+                    if whole_result_row:
+                        response_item["whole_question_result"] = True
+                    else:
+                        response_item["major_question_no"] = question_no
+                    if local_package and not is_trial:
+                        try:
+                            record = _save_batch_record(
+                                user_id=user_id,
+                                subject_id=subject_id_value,
+                                exam_id=exam_id_value,
+                                local_package=local_package,
+                                payload={
+                                    **response_item,
+                                    "mcp_service_id": str(service_uuid),
+                                    "grading_mode": mode,
+                                    "is_trial": is_trial,
+                                },
+                            )
+                            response_item["grading_record"] = _grading_record_to_dict(record)
+                        except Exception as save_exc:
+                            mcp_logger.error(f"保存试阅评分记录失败: key={item_key}, error={str(save_exc)}")
+                            response_item["save_error"] = f"保存评分记录失败: {str(save_exc)}"
+                    elif save_lookup_message:
+                        response_item["save_error"] = save_lookup_message
+                    results.append(response_item)
             else:
                 for sub_question, sub_result in extracted_subs:
                     sub_question_no = str(sub_question.get("question_no") or "").strip()
