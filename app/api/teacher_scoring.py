@@ -8328,23 +8328,33 @@ def run_parse_pipeline(payload: dict) -> dict:
             if {part.lower() for part in relative.parts} & _ZIP_SKIP_DIR_SEGMENTS:
                 continue
             if source.suffix.lower() == ".zip":
-                with zipfile.ZipFile(source) as archive:
-                    for member in archive.infolist():
-                        member_path = Path(member.filename.replace("\\", "/"))
-                        if member_path.is_absolute() or ".." in member_path.parts:
-                            continue
-                        safe_parts = [part for part in member_path.parts if part not in ("", ".")]
-                        if not safe_parts:
-                            continue
-                        if {part.lower() for part in safe_parts} & _ZIP_SKIP_DIR_SEGMENTS:
-                            continue
-                        target = input_dir.joinpath(*safe_parts)
-                        if member.is_dir():
-                            Path(_windows_long_path(target)).mkdir(parents=True, exist_ok=True)
-                            continue
-                        Path(_windows_long_path(target.parent)).mkdir(parents=True, exist_ok=True)
-                        with archive.open(member) as source_stream, target.open("wb") as target_stream:
-                            _copy_stream_in_chunks(source_stream, target_stream)
+                try:
+                    with zipfile.ZipFile(source) as archive:
+                        for member in archive.infolist():
+                            member_path = Path(member.filename.replace("\\", "/"))
+                            if member_path.is_absolute() or ".." in member_path.parts:
+                                continue
+                            safe_parts = [part for part in member_path.parts if part not in ("", ".")]
+                            if not safe_parts:
+                                continue
+                            if {part.lower() for part in safe_parts} & _ZIP_SKIP_DIR_SEGMENTS:
+                                continue
+                            target = input_dir.joinpath(*safe_parts)
+                            if member.is_dir():
+                                Path(_windows_long_path(target)).mkdir(parents=True, exist_ok=True)
+                                continue
+                            Path(_windows_long_path(target.parent)).mkdir(parents=True, exist_ok=True)
+                            with archive.open(member) as source_stream, target.open("wb") as target_stream:
+                                _copy_stream_in_chunks(source_stream, target_stream)
+                except (zipfile.BadZipFile, OSError):
+                    # 嵌套 zip 损坏或为空（如考生没真正压缩出的 0 字节 SZ.zip）：
+                    # 按普通文件原样保留，不让单个坏附件打崩整包解析
+                    target = input_dir / relative
+                    Path(_windows_long_path(target.parent)).mkdir(parents=True, exist_ok=True)
+                    try:
+                        shutil.copy2(_windows_long_path(source.resolve()), _windows_long_path(target.resolve()))
+                    except OSError:
+                        continue
                 continue
             target = input_dir / relative
             Path(_windows_long_path(target.parent)).mkdir(parents=True, exist_ok=True)
