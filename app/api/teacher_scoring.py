@@ -118,6 +118,46 @@ from app.services.teacher_scoring.common import (
     _to_result_score,
 )
 
+from app.services.teacher_scoring.schema_patches import (
+    _ensure_exam_blank_paper_column,
+    _ensure_exam_material_column,
+    _ensure_grading_record_schema,
+    _ensure_grading_standard_item_table,
+    _ensure_grading_standard_structure_column,
+    _ensure_grading_task_list_indexes,
+    _ensure_grading_task_schema,
+    _ensure_local_package_schema,
+)
+
+from app.services.teacher_scoring.access import (
+    _current_teacher,
+    _get_answer_id,
+    _get_exam_id,
+    _get_owned_exam,
+    _get_owned_exam_sync,
+    _get_owned_local_package,
+    _get_owned_package,
+    _get_package_id,
+    _get_subject_id,
+    _record_access_condition,
+    _resolve_owned_local_package_for_grading,
+    _subject_access_condition,
+)
+
+from app.services.teacher_scoring.serializers import (
+    _answer_file_to_dict,
+    _answer_sheet_to_dict,
+    _exam_to_dict,
+    _grading_record_to_dict,
+    _grading_standard_item_to_dict,
+    _grading_standard_to_dict,
+    _grading_template_to_dict,
+    _local_package_to_dict,
+    _package_to_dict,
+    _resolve_local_package_storage_root,
+    _subject_to_dict,
+)
+
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".svg"}
 STUDENT_ID_KEYS = ("id", "studentId", "student_id", "student_no", "studentNo", "studentIdNo")
@@ -197,134 +237,6 @@ def _effective_local_package_student_count(db, package_id: int, stored_count) ->
         return 0
 # 答案卷/空白卷关键词与学号正则已收敛至 file_role_recognition（第二步改造），
 # 经顶部 import 以原名称继续暴露。
-
-def _current_teacher(request: Request):
-    user = getattr(request.state, "user", None)
-    if not user:
-        return None, error_response("未登录", code=401, http_status_code=401)
-    return user, None
-
-
-def _subject_access_condition(user_id):
-    """管理员查看全部科目；教师只能访问明确分配给自己的科目。"""
-    admin = select(User.id).where(User.id == int(user_id), User.is_admin.is_(True)).exists()
-    assigned = select(BizSubjectTeacher.assignment_id).where(
-        BizSubjectTeacher.subject_id == BizSubject.subject_id,
-        BizSubjectTeacher.teacher_id == int(user_id),
-    ).exists()
-    return or_(admin, assigned)
-
-
-def _is_admin_condition(user_id):
-    return select(User.id).where(User.id == int(user_id), User.is_admin.is_(True)).exists()
-
-
-def _record_access_condition(model, user_id, subject_id_column=None):
-    """业务行按所属科目分配授权；没有科目字段的任务回退到创建者授权。"""
-    conditions = [_is_admin_condition(user_id)]
-    subject_column = subject_id_column or getattr(model, "subject_id", None)
-    if subject_column is not None:
-        conditions.append(subject_column.in_(
-            select(BizSubjectTeacher.subject_id).where(BizSubjectTeacher.teacher_id == int(user_id))
-        ))
-    else:
-        creator_column = getattr(model, "creator_id", None)
-        if creator_column is not None:
-            conditions.append(creator_column == int(user_id))
-    return or_(*conditions)
-
-
-def _subject_to_dict(subject: BizSubject):
-    return {
-        "subject_id": subject.subject_id,
-        "subject_no": subject.subject_no,
-        "subject_name": subject.subject_name,
-        "creator_id": subject.creator_id,
-        "created_at": (
-            subject.created_at.strftime("%Y-%m-%d %H:%M:%S")
-            if subject.created_at else None
-        ),
-        "remark": subject.remark,
-    }
-
-
-def _exam_to_dict(exam: BizExam):
-    return {
-        "id": exam.id,
-        "subject_id": exam.subject_id,
-        "exam_name": exam.exam_name,
-        "exam_time": (
-            exam.exam_time.strftime("%Y-%m-%d %H:%M:%S")
-            if exam.exam_time else None
-        ),
-        "answer_key_path": exam.answer_key_path,
-        "blank_paper_path": exam.blank_paper_path,
-        "material_path": getattr(exam, "material_path", None),
-        "creator_id": exam.creator_id,
-    }
-
-
-def _grading_standard_to_dict(standard: BizExamGradingStandard):
-    standard_items = getattr(standard, "_resolved_standard_items", None)
-    if standard_items is None:
-        standard_items = standard.standard_items
-    standard_items = _ensure_list_payload(standard_items)
-    return {
-        "standard_id": standard.standard_id,
-        "subject_id": standard.subject_id,
-        "exam_id": standard.exam_id,
-        "creator_id": standard.creator_id,
-        "version_no": standard.version_no,
-        "standard_items": standard_items,
-        "paper_structure_json": getattr(standard, "paper_structure_json", None),
-        "remark": standard.remark,
-        "created_at": (
-            standard.created_at.strftime("%Y-%m-%d %H:%M:%S")
-            if standard.created_at else None
-        ),
-        "updated_at": (
-            standard.updated_at.strftime("%Y-%m-%d %H:%M:%S")
-            if standard.updated_at else None
-        ),
-    }
-
-_grading_standard_item_table_ready = False
-
-
-def _ensure_grading_standard_item_table():
-    """为已有数据库补齐标准题目表（进程内只检查一次，避免每请求元数据往返）。"""
-    global _grading_standard_item_table_ready
-    if _grading_standard_item_table_ready:
-        return
-    try:
-        BizExamGradingStandardItem.__table__.create(bind=engine, checkfirst=True)
-        # 已有表补齐题目级备注列
-        from sqlalchemy import inspect, text
-        with engine.begin() as conn:
-            columns = {column["name"] for column in inspect(conn).get_columns("biz_exam_grading_standard_item")}
-            if "remark" not in columns:
-                conn.execute(text("ALTER TABLE biz_exam_grading_standard_item ADD COLUMN remark VARCHAR(255) NULL"))
-        _grading_standard_item_table_ready = True
-    except Exception as exc:
-        mcp_logger.error(f"ensure grading standard item table failed: {str(exc)}")
-        raise
-
-def _grading_standard_item_to_dict(item: BizExamGradingStandardItem):
-    return {
-        "item_id": item.item_id,
-        "question_no": item.question_no,
-        "question_type": item.question_type,
-        "mcp_service_id": item.mcp_service_id,
-        "mcp_service_name": item.mcp_service_name or "",
-        "question_text": item.question_text or "",
-        "reference_answer": item.reference_answer or "",
-        "grading_criteria": item.grading_criteria or "",
-        "question_version_no": item.question_version_no,
-        "source_standard_version_no": item.source_standard_version_no,
-        "mcp_params": item.mcp_params or {},
-        "max_score": float(item.max_score) if item.max_score is not None else None,
-        "remark": item.remark or "",
-    }
 
 
 def _normalize_standard_item_payload(item, index=1, allow_incomplete=False):
@@ -588,355 +500,7 @@ def _resolve_all_standard_items_for_versions(db, standards, subject_id, exam_id,
 
     return standard_list
 
-def _grading_template_to_dict(template: BizExamGradingTemplate):
-    return {
-        "template_id": template.template_id,
-        "subject_id": template.subject_id,
-        "exam_id": template.exam_id,
-        "creator_id": template.creator_id,
-        "template_name": template.template_name,
-        "template_items": _ensure_list_payload(template.template_items),
-        "description": template.description,
-        "created_at": (
-            template.created_at.strftime("%Y-%m-%d %H:%M:%S")
-            if template.created_at else None
-        ),
-        "updated_at": (
-            template.updated_at.strftime("%Y-%m-%d %H:%M:%S")
-            if template.updated_at else None
-        ),
-    }
-
-def _package_to_dict(package: BizExamPackage):
-    return {
-        "package_id": package.package_id,
-        "exam_id": package.exam_id,
-        "package_name": package.package_name,
-        "file_path": package.file_path,
-        "extract_path": package.extract_path,
-        "uploaded_at": (
-            package.uploaded_at.strftime("%Y-%m-%d %H:%M:%S")
-            if package.uploaded_at else None
-        ),
-    }
-
-
-_local_package_schema_ready = False
-
-
-def _ensure_local_package_schema():
-    """为已有数据库补齐本地试卷包持久化字段。
-
-    加进程内幂等标记（同 _ensure_grading_record_schema 的做法）：稳态下
-    每个进程只做一次 information_schema 检查，避免每个请求都为结构检查
-    付出额外的元数据往返。
-    """
-    global _local_package_schema_ready
-    if _local_package_schema_ready:
-        return
-    required_columns = {
-        "word_document_count": "INTEGER NOT NULL DEFAULT 0",
-        "total_word_size": "INTEGER NULL",
-        "parsed_students": "JSON NULL",
-        "parsed_image_manifest": "JSON NULL",
-        "reference_answers": "JSON NULL",
-        "blank_paper_json": "JSON NULL",
-        "answer_key_json": "JSON NULL",
-        "parsed_storage_path": "VARCHAR(500) NULL",
-        "file_fingerprint": "VARCHAR(128) NULL",
-    }
-    try:
-        inspector = sqlalchemy_inspect(engine)
-        if not inspector.has_table("biz_local_exam_package"):
-            BizLocalExamPackage.__table__.create(bind=engine, checkfirst=True)
-            _local_package_schema_ready = True
-            return
-        existing = {item["name"] for item in inspector.get_columns("biz_local_exam_package")}
-        missing = [(name, definition) for name, definition in required_columns.items() if name not in existing]
-        if not missing:
-            _local_package_schema_ready = True
-            return
-        with engine.begin() as connection:
-            for name, definition in missing:
-                connection.execute(text(
-                    f"ALTER TABLE biz_local_exam_package ADD COLUMN {name} {definition}"
-                ))
-        _local_package_schema_ready = True
-    except Exception as exc:
-        mcp_logger.error(f"补齐本地试卷包字段失败: {exc}")
-        raise
-
-
-_grading_task_schema_ready = False
-
-
-def _ensure_grading_task_schema():
-    """为已有数据库按需创建阅卷任务关联表（进程内只检查一次）。"""
-    global _grading_task_schema_ready
-    if _grading_task_schema_ready:
-        return
-    try:
-        BizExamGradingTask.__table__.create(bind=engine, checkfirst=True)
-        _grading_task_schema_ready = True
-    except Exception as exc:
-        mcp_logger.error(f"创建阅卷任务表失败: {exc}")
-        raise
-
-
-_grading_record_schema_ready = False
-
-
-def _ensure_grading_record_schema():
-    """为已有评分记录表补齐复核字段（needs_manual/needs_review/review_summary），进程内只执行一次。"""
-    global _grading_record_schema_ready
-    if _grading_record_schema_ready:
-        return
-    try:
-        inspector = sqlalchemy_inspect(engine)
-        if not inspector.has_table("biz_local_grading_record"):
-            BizLocalGradingRecord.__table__.create(bind=engine, checkfirst=True)
-            _grading_record_schema_ready = True
-            return
-        existing = {item["name"] for item in inspector.get_columns("biz_local_grading_record")}
-        migrations = []
-        if "needs_manual" not in existing:
-            migrations.append(
-                "ALTER TABLE biz_local_grading_record ADD COLUMN needs_manual TINYINT NOT NULL DEFAULT 0"
-            )
-        # v1.0.8 服务约定：needs_review=int 0/1 复核信号，review_summary=复核内容汇总
-        if "needs_review" not in existing:
-            migrations.append(
-                "ALTER TABLE biz_local_grading_record ADD COLUMN needs_review TINYINT NOT NULL DEFAULT 0"
-            )
-        if "review_summary" not in existing:
-            migrations.append(
-                "ALTER TABLE biz_local_grading_record ADD COLUMN review_summary TEXT"
-            )
-        if migrations:
-            with engine.begin() as connection:
-                for statement in migrations:
-                    connection.execute(text(statement))
-                    mcp_logger.info("评分记录表已补齐复核字段")
-        _grading_record_schema_ready = True
-    except Exception as exc:
-        mcp_logger.error(f"补齐评分记录表复核字段失败: {exc}")
-        raise
-
-
-_grading_task_list_indexes_ready = False
-
 # 阅卷任务列表批量聚合查询依赖的覆盖索引：(表, 索引名, 列)
-_GRADING_TASK_LIST_INDEXES = (
-    (
-        "biz_local_grading_record",
-        "idx_biz_local_record_package_trial_question",
-        ("local_package_id", "is_trial", "student_no", "question_no"),
-    ),
-    (
-        "biz_candidate_assignment",
-        "idx_biz_candidate_assignment_package_status",
-        ("local_package_id", "status"),
-    ),
-)
-
-
-def _ensure_grading_task_list_indexes():
-    """为阅卷任务列表的批量聚合查询补齐覆盖索引，进程内只检查一次。
-
-    任务列表按包聚合时：评分记录的 DISTINCT(学号, 题号) 需要
-    (local_package_id, is_trial, student_no, question_no) 才能不回表；
-    考生归属计数需要 (local_package_id, status) 避免回读含大 JSON 的
-    assignment_json 行。均为新增索引（不动既有索引），失败仅记日志不阻断。
-    """
-    global _grading_task_list_indexes_ready
-    if _grading_task_list_indexes_ready:
-        return
-    try:
-        inspector = sqlalchemy_inspect(engine)
-        for table_name, index_name, index_columns in _GRADING_TASK_LIST_INDEXES:
-            if not inspector.has_table(table_name):
-                continue
-            existing_columns = {
-                tuple(column for column in index.get("column_names") or [])
-                for index in inspector.get_indexes(table_name)
-            }
-            if index_columns in existing_columns:
-                continue
-            with engine.begin() as connection:
-                connection.execute(text(
-                    f"CREATE INDEX {index_name} ON {table_name} "
-                    f"({', '.join(index_columns)})"
-                ))
-            mcp_logger.info("已补齐覆盖索引 " + index_name)
-        _grading_task_list_indexes_ready = True
-    except Exception as exc:
-        # 索引缺失只影响查询速度，不影响正确性：记日志后放行，不阻断请求
-        mcp_logger.error(f"补齐阅卷任务列表覆盖索引失败: {exc}")
-        _grading_task_list_indexes_ready = True
-
-
-def _local_package_file_url(package: BizLocalExamPackage, relative_path: str) -> str:
-    path_text = str(relative_path or "").replace("\\", "/").lstrip("/")
-    return (
-        f"/api/v1/mcp/teacher-scoring/subjects/{package.subject_id}/"
-        f"exams/{package.exam_id}/local-packages/{package.local_package_id}/files"
-        f"?path={quote(path_text, safe='')}"
-    )
-
-
-def _resolve_local_package_storage_root(package: BizLocalExamPackage):
-    """Resolve local-package files from the current backend storage root only."""
-    stored_path = str(getattr(package, "parsed_storage_path", None) or "").strip()
-    if not stored_path:
-        return None
-
-    relative_path = Path(stored_path)
-    if relative_path.is_absolute() or ".." in relative_path.parts:
-        return None
-
-    try:
-        base_dir = Path(settings.MCP_BASE_DIR).resolve()
-        candidate = (base_dir / relative_path).resolve()
-        candidate.relative_to(base_dir)
-    except (OSError, ValueError):
-        return None
-    return candidate if candidate.is_dir() else None
-
-
-def _enrich_local_package_file_links(package: BizLocalExamPackage, value):
-    if isinstance(value, list):
-        return [_enrich_local_package_file_links(package, item) for item in value]
-    if not isinstance(value, dict):
-        return value
-
-    copied = {
-        key: _enrich_local_package_file_links(package, item)
-        for key, item in value.items()
-    }
-    storage_path = copied.get("storage_path")
-    relative_path = copied.get("relative_path")
-    if (storage_path or relative_path) and copied.get("file_name"):
-        file_path = storage_path or relative_path
-        copied["url"] = _local_package_file_url(package, file_path)
-    return copied
-
-
-
-def _local_package_to_dict(package: BizLocalExamPackage):
-    image_manifest = []
-    for item in package.parsed_image_manifest or []:
-        if not isinstance(item, dict):
-            continue
-        copied = dict(item)
-        relative_path = copied.get("relative_path") or copied.get("path") or copied.get("name")
-        file_path = copied.get("storage_path") or relative_path
-        copied["url"] = _local_package_file_url(package, file_path)
-        image_manifest.append(copied)
-    # 33A 的考生集合以 MCP 归属解析结果为准。历史试卷包可能仍保存着
-    # 旧文档解析得到的较小 student_count，这里读取已落盘的归属产物，
-    # 让详情页和后续报告立即反映真实考生数，无需重新上传试卷包。
-    student_count = package.student_count
-    assignment_result = load_candidate_assignments_artifact(
-        _resolve_local_package_storage_root(package)
-    )
-    if isinstance(assignment_result, dict) and str(assignment_result.get("paperCode") or "").upper() == "33A":
-        assignment_summary = assignment_result.get("summary") or {}
-        assignment_count = assignment_summary.get("assignedCandidateCount")
-        if assignment_count is None:
-            assignment_count = assignment_summary.get("candidateCount")
-        if assignment_count is not None:
-            try:
-                student_count = int(assignment_count)
-            except (TypeError, ValueError):
-                pass
-    return {
-        "local_package_id": package.local_package_id,
-        "package_id": f"local_{package.local_package_id}",
-        "subject_id": package.subject_id,
-        "exam_id": package.exam_id,
-        "creator_id": package.creator_id,
-        "package_name": _display_parsed_package_name(package.package_name, package.created_at),
-        "package_fingerprint": package.package_fingerprint,
-        "quick_fingerprint": package.quick_fingerprint,
-        "file_fingerprint": package.file_fingerprint,
-        "folder_name": package.folder_name,
-        "json_file_name": package.json_file_name,
-        "json_file_size": package.json_file_size,
-        "student_count": student_count,
-        "image_count": package.image_count,
-        "word_document_count": package.word_document_count,
-        "total_file_size": package.total_file_size,
-        "total_image_size": package.total_image_size,
-        "total_word_size": package.total_word_size,
-        "student_no_hash": package.student_no_hash,
-        "structure_summary": package.structure_summary or {},
-        "answer_index": package.answer_index or [],
-        "file_manifest": package.file_manifest or [],
-        "parsed_students": _enrich_local_package_file_links(package, package.parsed_students or []),
-        "parsed_image_manifest": image_manifest,
-        "reference_answers": package.reference_answers or [],
-        "blank_paper_json": package.blank_paper_json,
-        "answer_key_json": package.answer_key_json,
-        "parsed_storage_path": package.parsed_storage_path,
-        "status": package.status,
-        "created_at": (
-            package.created_at.strftime("%Y-%m-%d %H:%M:%S")
-            if package.created_at else None
-        ),
-        "updated_at": (
-            package.updated_at.strftime("%Y-%m-%d %H:%M:%S")
-            if package.updated_at else None
-        ),
-        "isLocal": True,
-    }
-
-
-_exam_blank_paper_column_ready = False
-
-
-def _ensure_exam_blank_paper_column():
-    """为已有考试表补齐空白卷结构缓存列（biz_exam.blank_paper_json），进程内只执行一次。"""
-    global _exam_blank_paper_column_ready
-    if _exam_blank_paper_column_ready:
-        return
-    try:
-        inspector = sqlalchemy_inspect(engine)
-        existing = (
-            {item["name"] for item in inspector.get_columns("biz_exam")}
-            if inspector.has_table("biz_exam")
-            else set()
-        )
-        if "blank_paper_json" not in existing:
-            with engine.begin() as connection:
-                connection.execute(text("ALTER TABLE biz_exam ADD COLUMN blank_paper_json JSON NULL"))
-                mcp_logger.info("考试表已补齐 blank_paper_json 字段")
-        _exam_blank_paper_column_ready = True
-    except Exception as exc:
-        mcp_logger.error(f"补齐考试表 blank_paper_json 字段失败: {exc}")
-
-
-_exam_material_column_ready = False
-
-
-def _ensure_exam_material_column():
-    """为已有考试表补齐素材文件夹列（biz_exam.material_path），进程内只执行一次。"""
-    global _exam_material_column_ready
-    if _exam_material_column_ready:
-        return
-    try:
-        inspector = sqlalchemy_inspect(engine)
-        existing = (
-            {item["name"] for item in inspector.get_columns("biz_exam")}
-            if inspector.has_table("biz_exam")
-            else set()
-        )
-        if "material_path" not in existing:
-            with engine.begin() as connection:
-                connection.execute(text("ALTER TABLE biz_exam ADD COLUMN material_path VARCHAR(255) NULL"))
-                mcp_logger.info("考试表已补齐 material_path 字段")
-        _exam_material_column_ready = True
-    except Exception as exc:
-        mcp_logger.error(f"补齐考试表 material_path 字段失败: {exc}")
 
 
 def _safe_material_relative_name(name: str) -> str:
@@ -1042,30 +606,6 @@ def _build_expected_sources_json(db, subject_id, exam_id) -> str:
         seen.add(name.lower())
         names.append(name)
     return json.dumps(names, ensure_ascii=False) if names else ""
-
-
-_standard_structure_column_ready = False
-
-
-def _ensure_grading_standard_structure_column():
-    """为阅卷标准表补齐结构快照列（biz_exam_grading_standard.paper_structure_json），进程内只执行一次。"""
-    global _standard_structure_column_ready
-    if _standard_structure_column_ready:
-        return
-    try:
-        inspector = sqlalchemy_inspect(engine)
-        existing = (
-            {item["name"] for item in inspector.get_columns("biz_exam_grading_standard")}
-            if inspector.has_table("biz_exam_grading_standard")
-            else set()
-        )
-        if "paper_structure_json" not in existing:
-            with engine.begin() as connection:
-                connection.execute(text("ALTER TABLE biz_exam_grading_standard ADD COLUMN paper_structure_json JSON NULL"))
-                mcp_logger.info("阅卷标准表已补齐 paper_structure_json 字段")
-        _standard_structure_column_ready = True
-    except Exception as exc:
-        mcp_logger.error(f"补齐阅卷标准表 paper_structure_json 字段失败: {exc}")
 
 
 def _save_exam_blank_paper_cache(exam_id, value: dict) -> None:
@@ -1185,137 +725,6 @@ def _find_supporting_word_document(root: Path, preferred_name: str | None = None
         key=lambda item: item.name.lower(),
     )
     return candidates[0] if candidates else None
-
-
-def _grading_record_to_dict(record: BizLocalGradingRecord, creator_name: str = "", include_raw: bool = True):
-    # 兼容早期试阅记录：当时只保存了 MCP 原始结果，没有把分数和评语
-    # 归一化到独立字段。读取时即时补齐，避免教师必须重新试阅。
-    raw_result = record.mcp_raw_json if include_raw else None
-    fallback_score = (
-        _extract_result_score(raw_result)
-        if record.score is None and include_raw
-        else None
-    )
-    fallback_comment = (
-        _extract_result_comment(raw_result)
-        if not record.grading_desc and include_raw
-        else None
-    )
-    return {
-        "record_id": record.record_id,
-        "local_package_id": record.local_package_id,
-        "package_id": f"local_{record.local_package_id}",
-        "subject_id": record.subject_id,
-        "exam_id": record.exam_id,
-        "package_fingerprint": record.package_fingerprint,
-        "student_no": record.student_no,
-        "question_no": record.question_no,
-        "question_label": record.question_label,
-        "grading_mode": record.grading_mode,
-        "mcp_service_id": record.mcp_service_id,
-        "mcp_service_name": record.mcp_service_name,
-        "template_id": record.template_id,
-        "template_name": record.template_name,
-        "standard_label": record.standard_label,
-        "standard_id": record.standard_id,
-        "standard_version_no": record.standard_version_no,
-        "question_version_no": record.question_version_no,
-        "score": (
-            float(record.score)
-            if record.score is not None
-            else fallback_score
-        ),
-        "max_score": float(record.max_score) if record.max_score is not None else None,
-        "grading_desc": record.grading_desc or fallback_comment,
-        "question_text": record.question_text,
-        "answer_text": record.answer_text,
-        "image_name": record.image_name,
-        "needs_manual": int(getattr(record, "needs_manual", 0) or 0),
-        "needs_review": int(getattr(record, "needs_review", 0) or 0),
-        "review_summary": str(getattr(record, "review_summary", "") or ""),
-        **({"mcp_raw_json": raw_result} if include_raw else {}),
-        "is_trial": record.is_trial,
-        "round_note": record.round_note,
-        "round_starred": bool(record.round_starred),
-        "creator_name": creator_name,
-        "graded_at": (
-            record.graded_at.strftime("%Y-%m-%d %H:%M:%S")
-            if record.graded_at else None
-        ),
-        "updated_at": (
-            record.updated_at.strftime("%Y-%m-%d %H:%M:%S")
-            if record.updated_at else None
-        ),
-    }
-def _answer_sheet_to_dict(answer: BizAnswerSheet):
-    answer_json = answer.page_mapping
-    if answer_json is None and answer.text_content:
-        try:
-            answer_json = json.loads(answer.text_content)
-        except (TypeError, json.JSONDecodeError):
-            answer_json = None
-
-    return {
-        "answer_id": answer.answer_id,
-        "student_no": answer.student_no,
-        "exam_id": answer.exam_id,
-        "package_id": answer.package_id,
-        "upload_type": answer.upload_type,
-        "file_path": answer.file_path,
-        "text_content": answer.text_content,
-        "answer_json": answer_json,
-        "uploaded_at": (
-            answer.uploaded_at.strftime("%Y-%m-%d %H:%M:%S")
-            if answer.uploaded_at else None
-        ),
-    }
-
-
-def _answer_file_to_dict(file: BizAnswerFile):
-    return {
-        "id": file.id,
-        "answer_id": file.answer_id,
-        "exam_id": file.exam_id,
-        "package_id": file.package_id,
-        "student_no": file.student_no,
-        "file_name": file.file_name,
-        "file_path": file.file_path,
-        "file_type": file.file_type,
-        "relative_path": file.relative_path,
-        "file_size": file.file_size,
-        "created_at": (
-            file.created_at.strftime("%Y-%m-%d %H:%M:%S")
-            if file.created_at else None
-        ),
-    }
-
-
-def _get_subject_id(request: Request):
-    try:
-        return int(request.path_params["subject_id"]), None
-    except (KeyError, TypeError, ValueError):
-        return None, error_response("科目ID不正确", code=400, http_status_code=400)
-
-
-def _get_exam_id(request: Request):
-    try:
-        return int(request.path_params["exam_id"]), None
-    except (KeyError, TypeError, ValueError):
-        return None, error_response("考试ID不正确", code=400, http_status_code=400)
-
-
-def _get_package_id(request: Request):
-    try:
-        return int(request.path_params["package_id"]), None
-    except (KeyError, TypeError, ValueError):
-        return None, error_response("试卷包ID不正确", code=400, http_status_code=400)
-
-
-def _get_answer_id(request: Request):
-    try:
-        return int(request.path_params["answer_id"]), None
-    except (KeyError, TypeError, ValueError):
-        return None, error_response("答卷ID不正确", code=400, http_status_code=400)
 
 
 def _parse_subject_payload(data):
@@ -3376,120 +2785,6 @@ def _parse_package_answers_background(package_id, exam_id, saved_path_str):
             )
     except Exception as e:
         mcp_logger.error(f"后台解析试卷包失败: package_id={package_id}, error={str(e)}")
-
-
-async def _get_owned_exam(db, user_id, subject_id, exam_id):
-    subject = db.execute(
-        select(BizSubject).where(
-            BizSubject.subject_id == subject_id,
-            _subject_access_condition(user_id),
-        )
-    ).scalar_one_or_none()
-    if not subject:
-        return None
-
-    return db.execute(
-        select(BizExam).where(
-            BizExam.id == exam_id,
-            BizExam.subject_id == subject_id,
-        )
-    ).scalar_one_or_none()
-
-
-def _get_owned_exam_sync(db, user_id, subject_id, exam_id):
-    """_get_owned_exam 的同步版本：解析子进程内没有事件循环，直接同步查询。"""
-    subject = db.execute(
-        select(BizSubject).where(
-            BizSubject.subject_id == subject_id,
-            _subject_access_condition(user_id),
-        )
-    ).scalar_one_or_none()
-    if not subject:
-        return None
-
-    return db.execute(
-        select(BizExam).where(
-            BizExam.id == exam_id,
-            BizExam.subject_id == subject_id,
-        )
-    ).scalar_one_or_none()
-
-
-async def _get_owned_package(db, user_id, subject_id, exam_id, package_id):
-    exam = await _get_owned_exam(db, user_id, subject_id, exam_id)
-    if not exam:
-        return None
-
-    return db.execute(
-        select(BizExamPackage).where(
-            BizExamPackage.package_id == package_id,
-            BizExamPackage.exam_id == exam_id,
-        )
-    ).scalar_one_or_none()
-
-
-
-async def _get_owned_local_package(db, user_id, subject_id, exam_id, local_package_id):
-    exam = await _get_owned_exam(db, user_id, subject_id, exam_id)
-    if not exam:
-        return None
-
-    return db.execute(
-        select(BizLocalExamPackage).where(
-            BizLocalExamPackage.local_package_id == int(local_package_id),
-            BizLocalExamPackage.subject_id == subject_id,
-            BizLocalExamPackage.exam_id == exam_id,
-            BizLocalExamPackage.status == "active",
-        )
-    ).scalar_one_or_none()
-
-
-async def _resolve_owned_local_package_for_grading(
-    db,
-    user_id,
-    subject_id,
-    exam_id,
-    local_package_id=None,
-    *,
-    package_fingerprint="",
-    quick_fingerprint="",
-    student_no_hash="",
-):
-    package = await _get_owned_local_package(db, user_id, subject_id, exam_id, local_package_id) if local_package_id else None
-    if package:
-        return package, ""
-
-    base_filters = [
-        BizLocalExamPackage.subject_id == subject_id,
-        BizLocalExamPackage.exam_id == exam_id,
-        _record_access_condition(BizLocalExamPackage, user_id),
-        BizLocalExamPackage.status == "active",
-    ]
-    lookup_options = [
-        ("package_fingerprint", str(package_fingerprint or "").strip()),
-        ("quick_fingerprint", str(quick_fingerprint or "").strip()),
-        ("student_no_hash", str(student_no_hash or "").strip()),
-    ]
-    for field_name, field_value in lookup_options:
-        if not field_value:
-            continue
-        column = getattr(BizLocalExamPackage, field_name)
-        package = db.execute(
-            select(BizLocalExamPackage)
-            .where(*base_filters, column == field_value)
-            .order_by(BizLocalExamPackage.updated_at.desc(), BizLocalExamPackage.local_package_id.desc())
-        ).scalars().first()
-        if package:
-            return package, f"已通过 {field_name} 匹配本地试卷包"
-
-    reason_parts = []
-    if local_package_id:
-        reason_parts.append(f"local_package_id={local_package_id}")
-    for field_name, field_value in lookup_options:
-        if field_value:
-            reason_parts.append(f"{field_name}={field_value[:16]}...")
-    detail = "，".join(reason_parts) or "未提供本地试卷包ID或指纹"
-    return None, f"未找到可保存的本地试卷包（{detail}）"
 
 
 def _resolve_student_answer_folder(local_package, student_no, *, include_empty=False):
