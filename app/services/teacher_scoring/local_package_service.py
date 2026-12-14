@@ -9,8 +9,16 @@ import zipfile
 from pathlib import Path
 from uuid import uuid4
 
+from sqlalchemy import func, select
+
 from app.core.config import settings
+from app.models.engine import get_db
+from app.models.exam.biz_models import BizLocalExamPackage, BizLocalGradingRecord
 from app.services.assignment_strategies import resolve_exam_strategy
+from app.services.candidate_assignment_pipeline import (
+    load_candidate_assignments_artifact,
+    persist_candidate_assignments,
+)
 from app.services.candidate_assignment_pipeline import parse_candidate_assignments
 from app.services.file_role_recognition import (
     is_answer_supporting_document as _is_answer_supporting_document,
@@ -20,11 +28,17 @@ from app.services.file_role_recognition import (
 from app.services.paper_structure_builder import parse_blank_paper
 from app.services.package_structure_recognition import infer_paper_prefix
 from app.services.structure_serializer import serialize_package
+from app.services.teacher_scoring.access import _get_owned_exam, _record_access_condition
 from app.services.teacher_scoring.common import (
     _copy_stream_in_chunks,
+    _parsed_package_name,
     _save_upload_file_stream,
+    _to_int_or_none,
 )
 from app.services.teacher_scoring.constants import LOCAL_PACKAGE_STAGE_DIR
+from app.services.teacher_scoring.schema_patches import _ensure_local_package_schema
+from app.services.teacher_scoring.serializers import _local_package_to_dict
+from app.services.teacher_scoring.storage import _build_local_package_final_dir
 from app.services.teacher_scoring.parse_pipeline import _collect_candidate_folder_paths
 from app.services.teacher_scoring_document_parser import process_package_documents
 from app.utils.logging import mcp_logger
@@ -262,3 +276,209 @@ async def process_local_package_files(
                 http_status_code=400,
             )
         raise ScoringActionError(f"试卷包文档转换失败: {exc}", code=500, http_status_code=500)
+
+
+
+async def register_local_package_record(
+    *,
+    user_id,
+    subject_id,
+    exam_id,
+    package_name,
+    package_fingerprint,
+    source_token,
+    structure_summary,
+    answer_index,
+    file_manifest,
+    data,
+):
+    """登记或按指纹匹配浏览器本地试卷包，返回 (响应载荷, 消息)。
+
+    探测模式（data.probe）只读不写；正式登记负责落库与暂存目录迁移。
+    """
+    def _pick_best_package_id(candidates):
+        """从 (local_package_id, updated_at) 行中选最优记录 ID。
+
+        匹配阶段只查主键和更新时间两个小字段，避免把 parsed_students 等
+        几十 MB 的 JSON 大字段拉进 MySQL 排序缓冲区（Out of sort memory）。
+        优先选历史评分记录最多的试卷包，其次按更新时间。
+        """
+        candidate_list = [
+            (int(row[0]), row[1].timestamp() if row[1] else 0)
+            for row in (candidates or [])
+            if row[0] is not None
+        ]
+        if not candidate_list:
+            return None
+        record_count_map = {}
+        ids = [item[0] for item in candidate_list]
+        count_rows = db.execute(
+            select(
+                BizLocalGradingRecord.local_package_id,
+                func.count(BizLocalGradingRecord.record_id),
+            )
+            .where(
+                _record_access_condition(BizLocalGradingRecord, user_id),
+                BizLocalGradingRecord.local_package_id.in_(ids),
+            )
+            .group_by(BizLocalGradingRecord.local_package_id)
+        ).all()
+        record_count_map = {row[0]: int(row[1] or 0) for row in count_rows}
+        return sorted(
+            candidate_list,
+            key=lambda item: (record_count_map.get(item[0], 0), item[1], item[0]),
+            reverse=True,
+        )[0][0]
+
+    def _package_has_real_students(package) -> bool:
+        # 只有解析出真实题目（非 is_blank 且 result 非空）的试卷包才可复用；
+        # 历史“考生数量对、题目全空”的坏缓存不允许再被指纹匹配命中。
+        students = package.parsed_students
+        if not isinstance(students, list):
+            return False
+        return any(
+            isinstance(student, dict)
+            and not student.get("is_blank")
+            and isinstance(student.get("result"), list)
+            and student["result"]
+            for student in students
+        )
+
+    def _find_matching_package(db):
+        # 四级匹配：完整指纹 -> 快速指纹 -> 学号哈希 -> 文件指纹。
+        # 文件指纹只依赖原始文件（路径+大小+内容哈希），可以在
+        # Word 全量转换之前计算，用于“重复上传同一试卷包”秒级复用。
+        for condition in (
+            [BizLocalExamPackage.package_fingerprint == package_fingerprint],
+            [BizLocalExamPackage.quick_fingerprint == quick_fingerprint] if quick_fingerprint else None,
+            [BizLocalExamPackage.student_no_hash == student_no_hash] if student_no_hash else None,
+            [BizLocalExamPackage.file_fingerprint == file_fingerprint] if file_fingerprint else None,
+        ):
+            if not condition:
+                continue
+            rows = db.execute(
+                select(
+                    BizLocalExamPackage.local_package_id,
+                    BizLocalExamPackage.updated_at,
+                ).where(
+                    *base_package_filters,
+                    *condition,
+                )
+            ).all()
+            best_id = _pick_best_package_id(rows)
+            if best_id is None:
+                continue
+            candidate = db.execute(
+                select(BizLocalExamPackage).where(
+                    BizLocalExamPackage.local_package_id == best_id
+                )
+            ).scalar_one_or_none()
+            if candidate is not None and _package_has_real_students(candidate):
+                return candidate
+        return None
+
+    _ensure_local_package_schema()
+    with get_db() as db:
+        exam = await _get_owned_exam(db, user_id, subject_id, exam_id)
+        if not exam:
+            raise ScoringActionError("考试不存在或无权访问", code=404, http_status_code=404)
+
+        base_package_filters = [
+            BizLocalExamPackage.subject_id == subject_id,
+            BizLocalExamPackage.exam_id == exam_id,
+            _record_access_condition(BizLocalExamPackage, user_id),
+            BizLocalExamPackage.status == "active",
+        ]
+        quick_fingerprint = str(data.get("quick_fingerprint") or "").strip()
+        student_no_hash = str(data.get("student_no_hash") or "").strip()
+        file_fingerprint = str(data.get("file_fingerprint") or "").strip()
+        probe = bool(data.get("probe"))
+        package = _find_matching_package(db)
+        matched = package is not None
+        if matched and probe:
+            # 探测模式：只查询是否已有同内容试卷包，不改动任何数据。
+            return {"matched": True, "package": _local_package_to_dict(package)}, "已匹配历史试卷包"
+        if not package:
+            if probe:
+                # 探测未命中时不创建记录，等真正解析完成后再登记。
+                return {"matched": False, "package": None}, "操作成功"
+            package = BizLocalExamPackage(
+                subject_id=subject_id,
+                exam_id=exam_id,
+                creator_id=int(user_id),
+                package_name=_parsed_package_name(package_name) if source_token else package_name,
+                package_fingerprint=package_fingerprint,
+            )
+            db.add(package)
+
+        if not matched and source_token:
+            package_name = _parsed_package_name(package_name)
+        package.package_name = package_name
+        package.quick_fingerprint = quick_fingerprint or None
+        package.file_fingerprint = file_fingerprint or None
+        package.folder_name = str(data.get("folder_name") or "").strip() or None
+        package.json_file_name = str(data.get("json_file_name") or "").strip() or None
+        package.json_file_size = _to_int_or_none(data.get("json_file_size"))
+        package.student_count = _to_int_or_none(data.get("student_count")) or len(answer_index)
+        package.image_count = _to_int_or_none(data.get("image_count")) or len(file_manifest)
+        package.word_document_count = _to_int_or_none(data.get("word_document_count")) or 0
+        package.total_file_size = _to_int_or_none(data.get("total_file_size"))
+        package.total_image_size = _to_int_or_none(data.get("total_image_size"))
+        package.total_word_size = _to_int_or_none(data.get("total_word_size"))
+        package.student_no_hash = student_no_hash or None
+        package.structure_summary = structure_summary
+        package.answer_index = answer_index
+        package.file_manifest = file_manifest
+        if isinstance(data.get("parsed_students"), list):
+            package.parsed_students = data["parsed_students"]
+        if isinstance(data.get("parsed_image_manifest"), list):
+            package.parsed_image_manifest = data["parsed_image_manifest"]
+        if source_token and structure_summary.get("answer_key_name"):
+            package.reference_answers = None
+            package.answer_key_json = None
+        if source_token and structure_summary.get("blank_paper_name"):
+            package.blank_paper_json = None
+        if isinstance(data.get("reference_answers"), list):
+            package.reference_answers = data["reference_answers"]
+        if isinstance(data.get("blank_paper_json"), dict):
+            package.blank_paper_json = data["blank_paper_json"]
+        if isinstance(data.get("answer_key_json"), dict):
+            package.answer_key_json = data["answer_key_json"]
+        package.status = "active"
+        db.commit()
+        db.refresh(package)
+
+    if source_token:
+        stage_dir = LOCAL_PACKAGE_STAGE_DIR / str(user_id) / source_token
+        with get_db() as db:
+            final_dir = _build_local_package_final_dir(db, package.local_package_id)
+        try:
+            final_dir.parent.mkdir(parents=True, exist_ok=True)
+            if final_dir.exists():
+                shutil.rmtree(final_dir)
+            if stage_dir.exists():
+                shutil.move(str(stage_dir), str(final_dir))
+                with get_db() as db:
+                    stored = db.execute(
+                        select(BizLocalExamPackage).where(
+                            BizLocalExamPackage.local_package_id == package.local_package_id
+                        )
+                    ).scalar_one_or_none()
+                    if stored:
+                        stored.parsed_storage_path = final_dir.relative_to(settings.MCP_BASE_DIR).as_posix()
+                        assignment_result = load_candidate_assignments_artifact(final_dir, stage_dir)
+                        persist_candidate_assignments(
+                            db,
+                            local_package_id=stored.local_package_id,
+                            subject_id=stored.subject_id,
+                            exam_id=stored.exam_id,
+                            creator_id=stored.creator_id,
+                            assignment_result=assignment_result,
+                        )
+                        db.commit()
+                        db.refresh(stored)
+                        package = stored
+        except Exception as exc:
+            mcp_logger.error(f"移动本地试卷包持久化文件失败: {exc}")
+
+    return {"matched": matched, "package": _local_package_to_dict(package)}, ("本地试卷包匹配成功" if matched else "本地试卷包登记成功")
