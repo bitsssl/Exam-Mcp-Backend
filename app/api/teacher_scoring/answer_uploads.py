@@ -31,7 +31,12 @@ from app.services.teacher_scoring.parse_pipeline import (
     _reset_parse_pipeline_pool,
     run_parse_pipeline,
 )
+from app.services.teacher_scoring.errors import ScoringActionError
 from app.services.teacher_scoring.serializers import _resolve_local_package_storage_root
+from app.services.teacher_scoring.upload_service import (
+    delete_answer_upload_record,
+    list_answer_uploads,
+)
 from app.services.teacher_scoring.storage import _windows_long_path
 from app.utils.logging import mcp_logger
 from app.utils.response import (
@@ -56,28 +61,7 @@ async def answer_uploads(request: Request):
     if error:
         return error
     if request.method == "GET":
-        with get_db() as db:
-            rows = db.execute(
-                select(BizPackageUpload, BizSubject, BizExam)
-                .join(BizSubject, BizSubject.subject_id == BizPackageUpload.subject_id)
-                .join(BizExam, BizExam.id == BizPackageUpload.exam_id)
-                .where(
-                    _subject_access_condition(user["user_id"]),
-                    _record_access_condition(BizPackageUpload, user["user_id"]),
-                )
-                .order_by(BizPackageUpload.upload_id.desc())
-            ).all()
-            return success_response([{
-                "upload_id": row.upload_id, "package_name": row.package_name,
-                "subject_id": row.subject_id, "subject_name": subject.subject_name,
-                "exam_id": row.exam_id, "exam_name": exam.exam_name,
-                "status": row.status, "parse_error": row.parse_error,
-                "assignment_status": row.assignment_status,
-                "assignment_error": row.assignment_error,
-                "local_package_id": row.local_package_id,
-                "storage_path": row.storage_path,
-                "uploaded_at": row.created_at.strftime("%Y-%m-%d %H:%M:%S"),
-            } for row, subject, exam in rows])
+        return success_response(list_answer_uploads(user["user_id"]))
 
     if request.method == "DELETE":
         try:
@@ -85,55 +69,11 @@ async def answer_uploads(request: Request):
         except (TypeError, ValueError):
             return error_response("上传记录ID不正确", code=400, http_status_code=400)
         try:
-            with get_db() as db:
-                item = db.execute(select(BizPackageUpload).where(
-                    BizPackageUpload.upload_id == upload_id,
-                    _record_access_condition(BizPackageUpload, user["user_id"]),
-                )).scalar_one_or_none()
-                if not item:
-                    return error_response("上传记录不存在或无权删除", code=404, http_status_code=404)
-                storage_path = str(item.storage_path or "")
-                local_package_id = _to_int_or_none(item.local_package_id)
-                local_storage_path = None
-                if local_package_id:
-                    local_package = db.execute(select(BizLocalExamPackage).where(
-                        BizLocalExamPackage.local_package_id == local_package_id,
-                        BizLocalExamPackage.subject_id == item.subject_id,
-                        BizLocalExamPackage.exam_id == item.exam_id,
-                    )).scalar_one_or_none()
-                    if local_package:
-                        local_storage_path = str(local_package.parsed_storage_path or "")
-                        delete_candidate_assignments(
-                            db,
-                            local_package_id=local_package_id,
-                        )
-                        db.execute(BizLocalGradingRecord.__table__.delete().where(
-                            BizLocalGradingRecord.local_package_id == local_package_id,
-                        ))
-                        db.delete(local_package)
-                db.delete(item)
-                db.commit()
-            if storage_path:
-                stored_root = (Path(settings.MCP_BASE_DIR) / storage_path).resolve()
-                base_root = Path(settings.MCP_BASE_DIR).resolve()
-                try:
-                    stored_root.relative_to(base_root)
-                except ValueError:
-                    stored_root = None
-                if stored_root and stored_root.exists():
-                    shutil.rmtree(stored_root, ignore_errors=True)
-                if local_storage_path:
-                    local_root = (Path(settings.MCP_BASE_DIR) / local_storage_path).resolve()
-                    try:
-                        local_root.relative_to(base_root)
-                    except ValueError:
-                        local_root = None
-                    if local_root and local_root.exists():
-                        shutil.rmtree(local_root, ignore_errors=True)
-        except SQLAlchemyError as exc:
-            mcp_logger.error(f"删除答卷上传记录失败: {str(exc)}")
-            return error_response(f"删除答卷上传记录失败: {str(exc)}", code=500, http_status_code=500)
+            delete_answer_upload_record(user["user_id"], upload_id)
+        except ScoringActionError as exc:
+            return error_response(exc.message, code=exc.code, http_status_code=exc.http_status_code)
         return success_response(None, message="答卷上传记录已删除", code=0)
+
 
     try:
         form = await request.form(max_files=20000, max_fields=10000, max_part_size=512 * 1024 * 1024)
