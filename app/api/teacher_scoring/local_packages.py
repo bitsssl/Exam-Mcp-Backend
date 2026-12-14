@@ -4,40 +4,18 @@ from app.core.config import settings
 from app.models.engine import get_db
 from app.models.exam.biz_models import (
     BizExamGradingTask,
-    BizExamGradingTemplate,
-    BizLocalExamPackage,
     BizLocalGradingRecord,
     BizPackageUpload,
 )
 from app.models.modules.users import User
-from app.services.assignment_strategies import resolve_exam_strategy
-from app.services.candidate_assignment_pipeline import (
-    load_candidate_assignments_artifact,
-    parse_candidate_assignments,
-    persist_candidate_assignments,
-)
+from app.services.candidate_assignment_pipeline import load_candidate_assignments_artifact
 from app.services.candidate_assignment_store import (
     assignment_to_dict,
     delete_candidate_assignments,
     list_candidate_assignments,
 )
-from app.services.file_role_recognition import (
-    is_answer_supporting_document as _is_answer_supporting_document,
-    is_blank_supporting_document as _is_blank_supporting_document,
-    is_student_answer_document as _is_student_answer_document,
-)
-from app.services.package_structure_recognition import (
-    infer_paper_prefix,
-    recognize_package_structure,
-)
-from app.services.package_student_store import (
-    get_student_answer_json,
-    list_student_nos,
-)
-from app.services.paper_structure_builder import (
-    enrich_reference_answers_with_max_score,
-    parse_blank_paper,
-)
+from app.services.package_structure_recognition import recognize_package_structure
+from app.services.paper_structure_builder import enrich_reference_answers_with_max_score
 from app.services.structure_serializer import serialize_package
 from app.services.teacher_scoring.access import (
     _current_teacher,
@@ -48,17 +26,11 @@ from app.services.teacher_scoring.access import (
     _record_access_condition,
 )
 from app.services.teacher_scoring.common import (
-    _copy_stream_in_chunks,
-    _extract_result_comment,
-    _extract_result_score,
     _normalize_local_package_id,
-    _parsed_package_name,
     _safe_upload_name,
-    _save_upload_file_stream,
     _success_response_with_data,
     _to_int_or_none,
 )
-from app.services.teacher_scoring.constants import LOCAL_PACKAGE_STAGE_DIR
 from app.services.teacher_scoring.exam_materials import (
     _bound_exam_blank_paper_json,
     _expected_reference_questions_from_package,
@@ -71,7 +43,6 @@ from app.services.teacher_scoring.local_package_service import (
 )
 from app.services.teacher_scoring.package_parsing import _resolve_student_answer_folder
 from app.services.teacher_scoring.package_results import collect_local_package_results_data
-from app.services.teacher_scoring.parse_pipeline import _collect_candidate_folder_paths
 from app.services.teacher_scoring.result_processing import (
     _apply_database_q4_route_selection,
     _save_local_grading_record,
@@ -86,32 +57,22 @@ from app.services.teacher_scoring.serializers import (
     _local_package_to_dict,
     _resolve_local_package_storage_root,
 )
-from app.services.teacher_scoring.standards_service import _effective_local_package_student_count
-from app.services.teacher_scoring.storage import _build_local_package_final_dir
-from app.services.teacher_scoring_document_parser import (
-    process_package_documents,
-    process_reference_document,
-)
+from app.services.teacher_scoring_document_parser import process_reference_document
 from app.utils.logging import mcp_logger
 from app.utils.response import (
     error_response,
     success_response,
 )
 from pathlib import Path
-from sqlalchemy import (
-    func,
-    select,
-)
+from sqlalchemy import select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import defer
 from starlette.requests import Request
 from starlette.responses import FileResponse
-from uuid import uuid4
 import json
 import os
 import shutil
 import subprocess
-import zipfile
 
 
 async def register_local_package(request: Request):
@@ -160,8 +121,6 @@ async def register_local_package(request: Request):
     except ScoringActionError as exc:
         return error_response(exc.message, code=exc.code, http_status_code=exc.http_status_code)
     return success_response(payload, message=message, code=0)
-
-
 
 
 async def process_local_package(request: Request):
@@ -228,8 +187,6 @@ async def process_local_package(request: Request):
     except ScoringActionError as exc:
         return error_response(exc.message, code=exc.code, http_status_code=exc.http_status_code)
     return success_response(payload, message="试卷包文档已批量转换并解析", code=0)
-
-
 
 
 async def get_local_package(request: Request):
@@ -372,8 +329,6 @@ async def get_local_package_results_data(request: Request):
     except ScoringActionError as exc:
         return error_response(exc.message, code=exc.code, http_status_code=exc.http_status_code)
     return success_response(payload)
-
-
 
 
 async def import_local_package_reference_answers(request: Request):

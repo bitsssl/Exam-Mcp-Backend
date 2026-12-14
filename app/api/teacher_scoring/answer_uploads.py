@@ -3,24 +3,19 @@
 from app.core.config import settings
 from app.models.engine import get_db
 from app.models.exam.biz_models import (
-    BizExam,
     BizLocalExamPackage,
-    BizLocalGradingRecord,
     BizPackageUpload,
-    BizSubject,
 )
 from app.services.assignment_strategies import resolve_exam_strategy
 from app.services.candidate_assignment_pipeline import (
     parse_candidate_assignments,
     persist_candidate_assignments,
 )
-from app.services.candidate_assignment_store import delete_candidate_assignments
 from app.services.package_structure_recognition import infer_paper_prefix
 from app.services.teacher_scoring.access import (
     _current_teacher,
     _get_owned_exam,
     _record_access_condition,
-    _subject_access_condition,
 )
 from app.services.teacher_scoring.common import (
     _save_upload_file_stream,
