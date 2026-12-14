@@ -158,6 +158,29 @@ from app.services.teacher_scoring.serializers import (
     _subject_to_dict,
 )
 
+from app.services.teacher_scoring.storage import (
+    _build_local_package_final_dir,
+    _remove_exam_file,
+    _safe_extract_zip,
+    _save_exam_file,
+    _save_package_file,
+    _student_no_from_file,
+    _windows_long_path,
+    _ZIP_SKIP_DIR_SEGMENTS,
+    _zip_member_parts,
+)
+
+from app.services.teacher_scoring.exam_materials import (
+    _bound_exam_blank_paper_json,
+    _build_expected_sources_json,
+    _expected_reference_questions_from_package,
+    _find_supporting_word_document,
+    _remove_exam_material_folder,
+    _safe_material_relative_name,
+    _save_exam_blank_paper_cache,
+    _save_exam_material_files,
+)
+
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".gif", ".webp", ".svg"}
 STUDENT_ID_KEYS = ("id", "studentId", "student_id", "student_no", "studentNo", "studentIdNo")
@@ -166,31 +189,6 @@ ZIP_MEMBER_BATCH_SIZE = 100
 DB_INSERT_BATCH_SIZE = 100
 LOCAL_PACKAGE_STAGE_DIR = Path(settings.MCP_BASE_DIR) / "data" / "teacher_scoring" / "local-package-staging"
 LOCAL_PACKAGE_DATA_DIR = Path(settings.MCP_BASE_DIR) / "data" / "teacher_scoring" / "local-packages"
-
-
-def _build_local_package_final_dir(db, local_package_id: int) -> Path:
-    """本地试卷包最终存储目录：local-packages/<考试名>/<试卷包名>_<包ID>。
-
-    目录名只用于人工辨识（一眼看出是哪场考试的哪个包）；所有路径解析
-    都读 parsed_storage_path 字段，因此改名/迁移不影响评分。包 ID 作
-    后缀保证同名考试、同名包（重新上传）不冲突。
-    """
-    package = db.execute(
-        select(BizLocalExamPackage).where(BizLocalExamPackage.local_package_id == local_package_id)
-    ).scalar_one_or_none()
-    if package is None:
-        return LOCAL_PACKAGE_DATA_DIR / f"unknown-{local_package_id}"
-    exam_name = db.execute(
-        select(BizExam.exam_name).where(
-            BizExam.subject_id == package.subject_id,
-            BizExam.id == package.exam_id,
-        )
-    ).scalar_one_or_none()
-    exam_segment = _sanitize_storage_segment(exam_name, f"exam-{local_package_id}")
-    package_segment = _sanitize_storage_segment(
-        getattr(package, "package_name", None), f"package-{local_package_id}"
-    )
-    return LOCAL_PACKAGE_DATA_DIR / exam_segment / f"{package_segment}_{local_package_id}"
 
 # 答卷包解析在独立进程执行：解压、文档转换、报告序列化里大量 C 扩展
 # （zipfile 校验、lxml、JSON 编码）会长时间持有 GIL，线程池挡不住，
@@ -501,230 +499,6 @@ def _resolve_all_standard_items_for_versions(db, standards, subject_id, exam_id,
     return standard_list
 
 # 阅卷任务列表批量聚合查询依赖的覆盖索引：(表, 索引名, 列)
-
-
-def _safe_material_relative_name(name: str) -> str:
-    """素材文件的相对路径清洗：保留子目录层级，去掉盘符/..等越界部分。"""
-    text = str(name or "").replace("\\", "/").strip()
-    parts = [
-        part for part in text.split("/")
-        if part.strip() and part.strip() not in {".", ".."}
-    ]
-    return "/".join(parts)
-
-
-async def _save_exam_material_files(form, user_id: int, subject_id: int) -> str | None:
-    """保存考试素材文件夹（表单 material_files 多文件，文件名携带相对路径）。
-
-    返回素材文件夹相对 MCP_BASE_DIR 的目录路径；表单未携带素材文件时返回
-    None（表示本次未更换素材，保持原有目录不变）。
-    """
-    uploads = [value for key, value in form.multi_items() if key == "material_files"]
-    uploads = [item for item in uploads if getattr(item, "filename", None)]
-    if not uploads:
-        return None
-
-    folder = (
-        Path(settings.MCP_BASE_DIR)
-        / "media"
-        / "teacher_scoring"
-        / "exams"
-        / str(user_id)
-        / str(subject_id)
-        / f"material_{uuid4().hex}"
-    )
-    saved = 0
-    for upload_file in uploads:
-        relative = _safe_material_relative_name(upload_file.filename)
-        if not relative:
-            continue
-        target = folder / relative
-        if not target.resolve().parent.is_relative_to(folder.resolve()):
-            continue  # 越界路径跳过
-        target.parent.mkdir(parents=True, exist_ok=True)
-        await _save_upload_file_stream(upload_file, target)
-        saved += 1
-    if not saved:
-        return None
-    mcp_logger.info(f"考试素材文件夹已保存: {folder.relative_to(Path(settings.MCP_BASE_DIR)).as_posix()}（{saved} 个文件）")
-    return folder.relative_to(settings.MCP_BASE_DIR).as_posix()
-
-
-def _remove_exam_material_folder(relative_path: str | None) -> None:
-    """删除旧素材文件夹（仅允许删除 MCP 数据目录内的目录）。"""
-    value = str(relative_path or "").strip()
-    if not value:
-        return
-    base_root = Path(settings.MCP_BASE_DIR).resolve()
-    folder = (base_root / value).resolve()
-    try:
-        folder.relative_to(base_root)
-    except ValueError:
-        return
-    if folder.is_dir():
-        shutil.rmtree(folder, ignore_errors=True)
-
-
-def _build_expected_sources_json(db, subject_id, exam_id) -> str:
-    """从考试绑定的素材文件夹收集素材文件名，生成期望素材名单 JSON。
-
-    音频等评分服务用名单与考生工程/会话文件内记录的素材引用做证据比对，
-    缺了名单中的素材时在复核评语里提示人工核对。素材文件夹未上传/为空
-    时返回空串，服务不做比对。
-    """
-    try:
-        subject_value = int(subject_id)
-        exam_id_value = int(exam_id)
-    except (TypeError, ValueError):
-        return ""
-    exam = db.execute(
-        select(BizExam).where(
-            BizExam.id == exam_id_value,
-            BizExam.subject_id == subject_value,
-        )
-    ).scalar_one_or_none()
-    relative = str(getattr(exam, "material_path", "") or "").strip()
-    if not relative:
-        return ""
-    base_root = Path(settings.MCP_BASE_DIR).resolve()
-    folder = (base_root / relative).resolve()
-    try:
-        folder.relative_to(base_root)
-    except ValueError:
-        return ""
-    if not folder.is_dir():
-        return ""
-    junk_names = {"desktop.ini", "thumbs.db"}
-    names: list[str] = []
-    seen: set[str] = set()
-    for path in sorted(folder.rglob("*"), key=lambda item: item.name.lower()):
-        if not path.is_file():
-            continue
-        name = path.name
-        if name.startswith(".") or name.lower() in junk_names or name.lower() in seen:
-            continue
-        seen.add(name.lower())
-        names.append(name)
-    return json.dumps(names, ensure_ascii=False) if names else ""
-
-
-def _save_exam_blank_paper_cache(exam_id, value: dict) -> None:
-    """把大模型兜底解析出的空白卷结构缓存到考试行，避免每次读取都重新解析。"""
-    try:
-        _ensure_exam_blank_paper_column()
-        with get_db() as db:
-            db.execute(
-                update(BizExam)
-                .where(BizExam.id == int(exam_id))
-                .values(blank_paper_json=value)
-            )
-            db.commit()
-    except Exception as exc:
-        mcp_logger.warning(f"缓存考试空白卷结构失败: {exc}")
-
-
-def _bound_exam_blank_paper_json(exam: BizExam):
-    """读取当前考试绑定的空白试卷结构。
-
-    试卷包必须使用它所属 subject/exam 的空白试卷，不能复用其他试卷包缓存。
-    这里只返回解析后的结构元数据，解析图片仍由试卷包图片接口按需提供。
-
-    优先读考试行缓存（大模型兜底结果开销大，只在写入时缓存一次）；
-    未命中再解析文件，规则解析出空结构且大模型兜底成功时回写缓存。
-    """
-    cached = getattr(exam, "blank_paper_json", None)
-    if isinstance(cached, dict) and cached.get("大题"):
-        return cached
-    blank_path_text = str(getattr(exam, "blank_paper_path", "") or "").strip()
-    if not blank_path_text:
-        return None
-    base_dir = Path(settings.MCP_BASE_DIR).resolve()
-    candidate = (base_dir / blank_path_text).resolve()
-    try:
-        candidate.relative_to(base_dir)
-    except ValueError:
-        return None
-    if not candidate.is_file():
-        return None
-    try:
-        with tempfile.TemporaryDirectory(prefix="blank-paper-read-") as temp_dir:
-            parsed = parse_blank_paper(candidate, Path(temp_dir))
-        value = parsed.get("blank_paper_json") if isinstance(parsed, dict) else None
-        value = value if isinstance(value, dict) else None
-        if value and isinstance(parsed, dict) and parsed.get("parser_mode") == "llm_fallback":
-            _save_exam_blank_paper_cache(exam.id, value)
-        return value
-    except Exception as exc:
-        mcp_logger.warning(f"读取考试绑定空白试卷结构失败: {exc}")
-        return None
-
-
-def _expected_reference_questions_from_package(
-    package: BizLocalExamPackage,
-) -> list[dict[str, str]]:
-    """用已解析学生试卷里的题目结构约束参考答案导入题号。"""
-    students = package.parsed_students or []
-    if not isinstance(students, list):
-        return []
-
-    source_student = None
-    for student in students:
-        if isinstance(student, dict) and isinstance(student.get("result"), list):
-            source_student = student
-            break
-    if not source_student:
-        return []
-
-    result: list[dict[str, str]] = []
-    for major_index, major in enumerate(source_student.get("result") or [], 1):
-        if not isinstance(major, dict):
-            continue
-        major_text = str(major.get("question") or "").strip()
-        sub_questions = major.get("sub_question")
-        if isinstance(sub_questions, list) and sub_questions:
-            for sub_index, sub in enumerate(sub_questions, 1):
-                if not isinstance(sub, dict):
-                    continue
-                question_no = f"{major_index}.{sub_index}"
-                question_text = str(sub.get("question") or "").strip() or major_text
-                result.append(
-                    {
-                        "question_no": question_no,
-                        "question_text": question_text[:800],
-                    }
-                )
-        else:
-            result.append(
-                {
-                    "question_no": f"{major_index}.1",
-                    "question_text": major_text[:800],
-                }
-            )
-    return result
-
-
-def _find_supporting_word_document(root: Path, preferred_name: str | None = None) -> Path | None:
-    supporting_dir = root / "supporting"
-    if not supporting_dir.is_dir():
-        return None
-
-    if preferred_name:
-        preferred = (supporting_dir / Path(preferred_name).name).resolve()
-        try:
-            preferred.relative_to(supporting_dir.resolve())
-        except ValueError:
-            preferred = None
-        if preferred and preferred.is_file() and preferred.suffix.lower() in DOCUMENT_WORD_SUFFIXES:
-            return preferred
-
-    candidates = sorted(
-        (
-            path for path in supporting_dir.iterdir()
-            if path.is_file() and path.suffix.lower() in DOCUMENT_WORD_SUFFIXES
-        ),
-        key=lambda item: item.name.lower(),
-    )
-    return candidates[0] if candidates else None
 
 
 def _parse_subject_payload(data):
@@ -2272,81 +2046,9 @@ def _extract_setup_sql(question_text, mcp_params=None):
     return ";\n".join(statements)
 
 
-async def _save_exam_file(upload_file, user_id, subject_id, file_type):
-    if not upload_file or not getattr(upload_file, "filename", None):
-        return None
-
-    safe_name = _safe_upload_name(upload_file.filename)
-    save_dir = (
-        Path(settings.MCP_BASE_DIR)
-        / "media"
-        / "teacher_scoring"
-        / "exams"
-        / str(user_id)
-        / str(subject_id)
-    )
-    save_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_name = f"{file_type}_{uuid4().hex}_{safe_name}"
-    save_path = save_dir / saved_name
-    await _save_upload_file_stream(upload_file, save_path)
-
-    return save_path.relative_to(settings.MCP_BASE_DIR).as_posix()
-
-
-def _remove_exam_file(relative_path: str | None) -> None:
-    """删除考试附件，仅允许删除 MCP 数据目录内的文件。"""
-    value = str(relative_path or "").strip()
-    if not value:
-        return
-    base_root = Path(settings.MCP_BASE_DIR).resolve()
-    candidate = (base_root / value).resolve()
-    try:
-        candidate.relative_to(base_root)
-    except ValueError:
-        return
-    if candidate.is_file():
-        candidate.unlink()
-
-
-async def _save_package_file(upload_file, user_id, subject_id, exam_id):
-    if not upload_file or not getattr(upload_file, "filename", None):
-        return None, None
-
-    safe_name = _safe_upload_name(upload_file.filename)
-    save_dir = (
-        Path(settings.MCP_BASE_DIR)
-        / "media"
-        / "teacher_scoring"
-        / "packages"
-        / str(user_id)
-        / str(subject_id)
-        / str(exam_id)
-    )
-    save_dir.mkdir(parents=True, exist_ok=True)
-
-    saved_name = f"package_{uuid4().hex}_{safe_name}"
-    save_path = save_dir / saved_name
-    await _save_upload_file_stream(upload_file, save_path)
-
-    return save_path, save_path.relative_to(settings.MCP_BASE_DIR).as_posix()
-
-
-def _student_no_from_file(path: Path):
-    return path.stem[:50] or "unknown"
-
-
 # _detect_upload_type / _is_student_answer_document / _is_answer_supporting_document /
 # _is_blank_supporting_document 及其辅助函数已收敛至 file_role_recognition
 # （第二步改造），经顶部 import 以原名称继续暴露，调用点无需改动。
-
-
-def _zip_member_parts(member_name):
-    normalized = member_name.replace("\\", "/")
-    parts = [part for part in normalized.split("/") if part]
-    if any(part == ".." for part in parts):
-        return []
-    return parts
 
 
 # IDE/构建工具的产物目录：全是编译临时文件（如 VS 的 obj\Debug\Temporary
@@ -2355,54 +2057,6 @@ def _zip_member_parts(member_name):
 # .venv/site-packages/__pycache__/.gradle 等运行时依赖目录同样跳过：低代码
 # 工程里的虚拟环境有数千个深层文件（超 260 字符路径），评分模块扫描全班
 # 目录时会碰到它们导致整卷评分失败。
-_ZIP_SKIP_DIR_SEGMENTS = {"obj", "bin", ".vs", "packages", "node_modules",
-                          "__macosx", ".git", ".idea", ".venv", "venv",
-                          "site-packages", "__pycache__", ".gradle",
-                          ".metadata", ".settings"}
-
-
-def _windows_long_path(path: Path) -> str:
-    """给超长绝对路径加 \\\\?\\ 前缀（Windows 260 字符限制的官方解法）。"""
-    text = str(path)
-    if os.name != "nt":
-        return text
-    text = text.rstrip()
-    if text.startswith("\\\\?\\"):
-        return text
-    if text.startswith("\\\\"):  # UNC 路径
-        return "\\\\?\\UNC\\" + text[2:]
-    return "\\\\?\\" + text
-
-
-def _safe_extract_zip(zip_path: Path, extract_dir: Path):
-    extract_dir.mkdir(parents=True, exist_ok=True)
-    extract_root = extract_dir.resolve()
-    with zipfile.ZipFile(zip_path, "r") as zip_file:
-        for member_batch in _iter_batches(zip_file.infolist()):
-            for member in member_batch:
-                parts = _zip_member_parts(member.filename)
-                if not parts:
-                    continue
-                lowered = {part.lower() for part in parts}
-                if lowered & _ZIP_SKIP_DIR_SEGMENTS:
-                    continue  # IDE/构建产物：跳过（详见 _ZIP_SKIP_DIR_SEGMENTS）
-                target_path = extract_dir.joinpath(*parts).resolve()
-                try:
-                    target_path.relative_to(extract_root)
-                except ValueError:
-                    continue
-                try:
-                    if member.is_dir():
-                        target_path.mkdir(parents=True, exist_ok=True)
-                        continue
-                    target_path.parent.mkdir(parents=True, exist_ok=True)
-                    # Windows 260 字符路径限制：长路径加 \\?\ 前缀后可正常写入
-                    with zip_file.open(member) as source, open(_windows_long_path(target_path), "wb") as target:
-                        _copy_stream_in_chunks(source, target)
-                except OSError:
-                    # 单个文件解压失败（超长路径/被占用等）不再打崩整包解析：
-                    # 跳过该文件，后续解析按"文件缺失"口径处理
-                    continue
 
 
 def _is_likely_student_object(obj):
