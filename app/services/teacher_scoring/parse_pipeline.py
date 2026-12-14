@@ -196,9 +196,7 @@ def run_parse_pipeline(payload: dict) -> dict:
                 ).order_by(BizExamGradingStandard.version_no.desc(), BizExamGradingStandard.standard_id.desc())
             ).scalars().first()
             if latest_standard is not None:
-                # 该函数位于原 api 模块（A4 将迁至 standards_service），
-                # 延迟导入避免 services 包内循环依赖。
-                from app.api.teacher_scoring import _resolve_all_standard_items_for_versions
+                from app.services.teacher_scoring.standards_service import _resolve_all_standard_items_for_versions
                 _resolve_all_standard_items_for_versions(db, [latest_standard], subject_id, exam_id, user_id)
                 for item in getattr(latest_standard, "_resolved_standard_items", None) or []:
                     if isinstance(item, dict) and str(item.get("question_no") or "").strip():
