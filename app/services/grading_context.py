@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import mimetypes
 import re
 import os
 import shutil
 import tempfile
+import threading
+import time
 from pathlib import Path
 from typing import Any, Mapping
 
@@ -57,6 +60,161 @@ def _safe_image_path(package_root: Path, value: Any) -> Path | None:
     """解析产物题目节点里的图片引用相对 parsed/ 目录（media/<学号>_KS/…），
     兼容直接相对包根的旧引用——两处都找不到时返回 None。"""
     return _safe_path(package_root, value) or _safe_path(package_root / "parsed", value)
+
+
+_DDL_EVIDENCE_RE = re.compile(r"CREATE\s+TABLE\b", re.I)
+_BACKUP_NAME_RE = re.compile(r"bak|备份", re.I)
+_BACKUP_SUFFIXES = {".bak", ".dmp"}
+
+
+def _is_backup_file_name(name: Any) -> bool:
+    """备份文件识别（AnswerBAK.dmp/AnswerBAK.accdb/*.bak/备份*）。
+
+    备份文件归属 2.5：2.1 的取证文件清单不并入备份文件，
+    m29 评分时自行扫描考生目录拿备份取证。
+    """
+    text = str(name or "")
+    if _BACKUP_NAME_RE.search(text):
+        return True
+    return Path(text).suffix.lower() in _BACKUP_SUFFIXES
+_ANSWER_DOC_TEXT_CACHE: dict[str, str] = {}
+# Word COM 是单实例服务，批量评阅时多线程同时转换 .doc 会互相打断。
+# 这里串行化，并允许失败重试，避免一次失败就把空文本永久缓存。
+_ANSWER_DOC_LOCK = threading.Lock()
+_logger = logging.getLogger("mcp.grading_context")
+
+
+def _has_ddl_evidence(text: Any) -> bool:
+    """2.1 只把 CREATE TABLE 当表结构证据。
+
+    INSERT 只能反推字段，不能替代建表脚本，也不能覆盖截图；文件名列表同样不算。
+    """
+    value = str(text or "").strip()
+    return bool(value) and _DDL_EVIDENCE_RE.search(value) is not None
+
+
+_DDL_SKIP_PREFIXES = (
+    "create", "alter", "set", "comment", "drop", "insert", "copy", "owner",
+    "tablespace", "grant", "revoke", "select", "update", "delete", "use", "go",
+    "primary", "constraint", "foreign", "unique", "check", "key", "index",
+)
+_DDL_COLUMN_RE = re.compile(
+    r'^(?:"[^"]+"|`[^`]+`|\[[^\]]+\]|[A-Za-z_][\w$]*)\s+'
+    r'\[?(?:character|varchar2?|nvarchar2?|nchar|char|text|ntext|clob|'
+    r'numeric|decimal|number|int|integer|bigint|smallint|tinyint|mediumint|'
+    r'float|double|real|money|serial|bigserial|date|time|timestamp|'
+    r'datetime2?|smalldatetime|boolean|bool|bit|blob|bytea|binary|'
+    r'varbinary|image|jsonb?)\]?',
+    re.IGNORECASE,
+)
+
+
+def _ddl_completeness(text: Any) -> tuple[int, int]:
+    """粗略计算建表脚本完整度：(字段定义数, CREATE TABLE 数)。
+
+    只统计 CREATE TABLE 括号体内的字段行，避免把 dump 头、SET、COPY、
+    COMMENT、ALTER 等行误算成字段。用于比较 2.1 答题区抽取文本和
+    Answer.doc 全文谁更完整。
+    """
+    value = str(text or "")
+    tables = 0
+    columns = 0
+    in_table = False
+    depth = 0
+    for line in value.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not in_table:
+            if re.search(r"\bCREATE\s+TABLE\b", stripped, re.IGNORECASE):
+                tables += 1
+                in_table = True
+                depth = stripped.count("(") - stripped.count(")")
+                if depth <= 0:
+                    in_table = False
+            continue
+        # 表体结束行（如 ) ENGINE=... / )TABLESPACE ...）
+        if stripped.startswith(")"):
+            depth += stripped.count("(") - stripped.count(")")
+            if depth <= 0:
+                in_table = False
+            continue
+        body = stripped.rstrip(",").strip()
+        if not body or body.startswith(("--", "/*", "#")):
+            continue
+        first = body.split(None, 1)[0].strip('"`[]').lower()
+        if first not in _DDL_SKIP_PREFIXES and _DDL_COLUMN_RE.match(body):
+            columns += 1
+        depth += stripped.count("(") - stripped.count(")")
+        if depth <= 0:
+            in_table = False
+    return columns, tables
+
+
+def _is_more_complete_ddl(candidate: Any, current: Any) -> bool:
+    """候选脚本比当前脚本更完整时返回 True。字段数优先，表数次之。"""
+    cand_cols, cand_tables = _ddl_completeness(candidate)
+    cur_cols, cur_tables = _ddl_completeness(current)
+    if cand_cols != cur_cols:
+        return cand_cols > cur_cols
+    return cand_tables > cur_tables
+
+
+def _read_answer_doc_text(student_folder: Path | None) -> str:
+    """读取考生 Answer.doc/docx 的完整文本，用于 2.1 缺少脚本时兜底。
+
+    Word 转换较重，按文件路径缓存；只在这个考生的 2.1 文本没有 DDL/INSERT
+    且 2.3 文本也没有可用脚本时才会调用。
+    """
+    if student_folder is None:
+        return ""
+    for name in ("Answer.doc", "answer.doc", "Answer.docx", "answer.docx"):
+        path = student_folder / name
+        if not path.is_file():
+            continue
+        key = str(path)
+        with _ANSWER_DOC_LOCK:
+            if key in _ANSWER_DOC_TEXT_CACHE:
+                return _ANSWER_DOC_TEXT_CACHE[key]
+            text = ""
+            # 批量评阅时该函数运行在线程池里，Word COM 要求每个线程先初始化；
+            # 否则会偶发 Open/Close/SaveAs2 失败，拿不到 Answer.doc 全文。
+            try:
+                import pythoncom
+
+                pythoncom.CoInitialize()
+            except Exception:
+                pythoncom = None
+            try:
+                for attempt in range(3):
+                    try:
+                        from app.services.teacher_scoring_document_parser import (
+                            extract_document_source_lines,
+                        )
+
+                        text = "\n".join(extract_document_source_lines(path))
+                    except Exception as exc:
+                        _logger.warning(
+                            "读取 Answer.doc 失败（第 %d 次）: %s, error=%s",
+                            attempt + 1, path, exc,
+                        )
+                        text = ""
+                    if text:
+                        break
+                    if attempt < 2:
+                        time.sleep(0.5)
+            finally:
+                if pythoncom is not None:
+                    try:
+                        pythoncom.CoUninitialize()
+                    except Exception:
+                        pass
+            if text:
+                _ANSWER_DOC_TEXT_CACHE[key] = text
+                return text
+            # 失败结果不缓存，下次评阅可以重新尝试
+            _ANSWER_DOC_TEXT_CACHE.pop(key, None)
+    return ""
 
 
 def _iter_questions(student: dict[str, Any]):
@@ -220,7 +378,9 @@ def assemble_visual_scoring_config(
     source = f"{stem}\n{rubric}"
     dimensions = re.search(
         r"(?:宽|宽度|width)\s*[:：=]?\s*(\d+(?:\.\d+)?)\s*(?:像素|px)?"
-        r"[，,；;\s]*(?:高|高度|height)\s*[:：=]?\s*(\d+(?:\.\d+)?)",
+        # 宽高之间允许夹“（1 分）”这类逐项分值注解（如“画布宽度 700 px（1 分）；高度 400 px（1 分）”）
+        r"(?:[（(][^）)]*[）)])?[，,；;\s]*"
+        r"(?:高|高度|height)\s*[:：=]?\s*(\d+(?:\.\d+)?)",
         source,
         flags=re.IGNORECASE,
     )
@@ -257,13 +417,20 @@ def assemble_visual_scoring_config(
         # 通用评分流程；题干明确尺寸时始终以题目要求为准。
         try:
             from PIL import Image
+            # 考生成品图可能异常巨大（如 19843×11339≈2.25 亿像素的 PicA.jpg），
+            # PIL 默认 1.79 亿像素的 decompression bomb 上限会让 Image.open 直接
+            # 抛 DecompressionBombError，整题评阅失败。评分对象是本机试卷包内
+            # 的可信文件，放宽到 5 亿像素；此处只读尺寸，不触发像素解码。
+            Image.MAX_IMAGE_PIXELS = 500_000_000
             for item in answer_files or []:
                 path = item.get("path") if isinstance(item, dict) else None
                 if path and Path(path).is_file():
                     with Image.open(path) as image:
                         width, height = image.size
                     break
-        except (ImportError, OSError, ValueError):
+        except Exception:
+            # 尺寸读取是尽力而为的兜底：任何失败（含超大图）都回退 1×1，
+            # 真实尺寸由评分模块自己的文件头解析取证，不再打崩整题
             pass
     width = width or 1
     height = height or 1
@@ -545,6 +712,7 @@ def build_grading_context(
             ]
 
     answer_text = ""
+    prefer_context_answer_text = False
     if target:
         answer_text = str(target.get("answer") or target.get("text") or target.get("student_answer") or "").strip()
 
@@ -559,12 +727,56 @@ def build_grading_context(
         }
         has_db_topic2_siblings = "2.3" in sibling_nodes or "2.5" in sibling_nodes
         if has_db_topic2_siblings:
-            if not answer_text:
-                sib_23 = sibling_nodes.get("2.3")
-                if isinstance(sib_23, dict):
-                    answer_text = str(
-                        sib_23.get("answer") or sib_23.get("text") or sib_23.get("student_answer") or ""
-                    ).strip()
+            # 2.1 的建表截图经常放在 2.2/2.3。平台按题号派发时 2.1 自己
+            # 往往没有图，这里把兄弟题的图并入 2.1，避免 m29 只看 2.1 空图。
+            for sibling_no in ("2.2", "2.3", "2.5"):
+                sib_item = sibling_nodes.get(sibling_no)
+                if not isinstance(sib_item, dict):
+                    continue
+                sib_roles = sib_item.get("image_roles")
+                for image in sib_item.get("images") or []:
+                    if "blank_paper/" in _norm(image).lower():
+                        continue
+                    image_path = _safe_image_path(package_root, image) if package_root else None
+                    if not image_path:
+                        continue
+                    if _is_stem_image(
+                        str(image_path),
+                        package_root,
+                        stem_image_digests,
+                        sib_roles,
+                        allow_answer_on_image=allow_answer_on_image,
+                    ):
+                        continue
+                    if str(image_path) not in images:
+                        images.append(str(image_path))
+            # 2.1 的答题文字经常只是附件名（Answer.mdf；Answer_log.ldf），
+            # 这种不算建表证据；优先用 2.3 的建表脚本，2.3 也没有时再读
+            # Answer.doc 的完整文本（45565 的 2.3 文本会在 CREATE DATABASE
+            # 后截断，必须回退到原文档）。
+            # 2.1 的答题区文本可能被平台截断：Kingbase/PostgreSQL/MySQL/SQL Server
+            # 的长脚本都可能只剩前半段。不能只看“有没有 CREATE TABLE”，
+            # 要拿 2.3 文本和 Answer.doc 全文一起比较字段完整度，谁完整用谁。
+            candidates = []
+            sib_23 = sibling_nodes.get("2.3")
+            if isinstance(sib_23, dict):
+                sib_text = str(
+                    sib_23.get("answer") or sib_23.get("text") or sib_23.get("student_answer") or ""
+                ).strip()
+                if _has_ddl_evidence(sib_text):
+                    candidates.append(sib_text)
+            doc_text = _read_answer_doc_text(
+                _find_student_folder(package, student_no, base_dir=base_dir)
+            )
+            if _has_ddl_evidence(doc_text):
+                candidates.append(doc_text)
+            best_text = answer_text
+            for candidate in candidates:
+                if _is_more_complete_ddl(candidate, best_text):
+                    best_text = candidate
+            if best_text != answer_text:
+                answer_text = best_text
+                prefer_context_answer_text = True
             if candidate_assignment and package_root and package_root.is_dir():
                 existing_file_paths = {str(item.get("path") or "") for item in files}
                 for sibling_no in ("2.3", "2.5"):
@@ -577,6 +789,13 @@ def build_grading_context(
                     )
                     for sib_item in sib_files:
                         sib_path = str(sib_item.get("path") or "")
+                        # 备份文件归属 2.5：不并入 2.1 的文件清单；
+                        # m29 评分时自行扫描考生目录拿备份取证，不受影响
+                        if sib_path and (
+                            _is_backup_file_name(Path(sib_path).name)
+                            or _is_backup_file_name(str(sib_item.get("file_name") or ""))
+                        ):
+                            continue
                         if sib_path and sib_path not in existing_file_paths:
                             files.append(sib_item)
                             existing_file_paths.add(sib_path)
@@ -680,6 +899,7 @@ def build_grading_context(
         "answer_text": answer_text or file_text,
         "student_answer": answer_text or file_text,
         "student_sql": answer_text or file_text,
+        "prefer_context_answer_text": prefer_context_answer_text,
         "answer_files": files,
         "answer_files_json": json.dumps(
             {

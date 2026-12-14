@@ -306,6 +306,46 @@ def _convert_doc_to_docx(path: Path) -> tuple[Path, Path | None]:
     return temp_file, temp_file
 
 
+def convert_xls_to_xlsx(path: Path) -> Path:
+    """把 .xls（97-2003 BIFF）转成 .xlsx（Excel COM，FileFormat=51），返回临时文件路径。
+
+    openpyxl 读不了老格式 .xls；答案抽取需要读考生提交的 .xls 答卷，
+    借助本机 Excel（与 .doc→.docx 同一模式）转成 .xlsx 后交给
+    xlsx_cell_rows 读取。调用方负责读取后删除临时文件。
+    """
+    try:
+        import win32com.client  # type: ignore
+    except ImportError as exc:
+        raise RuntimeError("解析 .xls 文件需要 Windows Microsoft Excel 或 pywin32") from exc
+    with NamedTemporaryFile(suffix=".xlsx", delete=False) as temporary_file:
+        temp_file = Path(temporary_file.name)
+    excel = win32com.client.Dispatch("Excel.Application")
+    excel.Visible = False
+    excel.DisplayAlerts = 0
+    workbook = None
+    try:
+        workbook = excel.Workbooks.Open(str(path.resolve()), ReadOnly=True)
+        workbook.SaveAs(str(temp_file), FileFormat=51)  # xlOpenXMLWorkbook (.xlsx)
+        workbook.Close(False)
+        workbook = None
+    except Exception:
+        if temp_file.exists():
+            temp_file.unlink()
+        raise
+    finally:
+        if workbook is not None:
+            try:
+                workbook.Close(False)
+            except Exception:
+                pass
+        # Excel 进程可能已随转换异常退出：Quit 失败不掩盖原始异常
+        try:
+            excel.Quit()
+        except Exception:
+            pass
+    return temp_file
+
+
 def _split_answer_box(lines: Iterable[str]) -> tuple[str, str]:
     answers: list[str] = []
     criteria: list[str] = []
@@ -2399,33 +2439,105 @@ def _align_table_answer_topics(students: list[dict[str, Any]], standard_items: l
             student["question_documents"] = question_documents
 
 
+# 归一化时忽略的噪声字符：空白、全半角标点、引号、连字符/省略号等。
+# 题干与考生卷面常见 “A.” 与 “A．”、“…” 与 “...” 的差异，必须一并忽略，
+# 否则逐行比对会把题干行当成作答保留下来。
+_ANSWER_LINE_NOISE = re.compile(
+    r"[\s（）()【】\[\]、，,。．.：:；;？?！!“”\"‘’'「」『』《》<>—\-－…·~～]+"
+)
+
+
 def _normalized_answer_line(line) -> str:
     """作答行的归一化文本：去空白/全半角标点并转小写，用于题干行比对。"""
-    return re.sub(
-        r"[\s（）()【】\[\]、，,。．：:；;？?！!“”‘’「」『』]+",
-        "",
-        str(line or ""),
-    ).lower()
+    return _ANSWER_LINE_NOISE.sub("", str(line or "")).lower()
 
 
-def _strip_stem_lines_from_students(students, standard_items_for_alignment) -> None:
-    """剔除考生作答里与题干逐行重复的内容。
+def _answer_norm_map(text: str) -> tuple[str, list[int]]:
+    """返回（归一化文本，归一化后每个字符对应的原文下标）。"""
+    chars: list[str] = []
+    positions: list[int] = []
+    for index, char in enumerate(text):
+        if _ANSWER_LINE_NOISE.fullmatch(char):
+            continue
+        chars.append(char.lower())
+        positions.append(index)
+    return "".join(chars), positions
 
-    Word/文本作答卷的答卷文档里印着题目原文，考生在题目下方作答；按题
-    切分后，题干行会混进 answer。这里把与标准题干逐行重复（归一化后一致）
-    的行剔除，只保留考生自己写的内容；考生作答行不会与题干行完全一致，
-    不受影响。未提供标准条目（无比对来源）时不做处理。
+
+def _strip_spans_by_norm(text: str, targets: list[str]) -> str:
+    """按归一化子串把题干内容从作答文本中剔除。
+
+    答卷文档里题干有时被 Word 合并成一段（如 2.1 的（1）～（4）连在一行），
+    逐行相等匹配不到，这里按子串定位并删除对应原文片段。
     """
-    stem_lines: set[str] = set()
+    if not text or not targets:
+        return text
+    for _ in range(200):
+        normalized, positions = _answer_norm_map(text)
+        hit = None
+        for target in targets:
+            position = normalized.find(target)
+            if position >= 0:
+                hit = (positions[position], positions[position + len(target) - 1] + 1)
+                break
+        if hit is None:
+            break
+        text = text[: hit[0]] + "\n" + text[hit[1]:]
+    return text
+
+
+# 题干配图的图注行，如“图2 数据表结构与数据”“图4“无人机飞行申请管理系统” 主界面”
+RE_ANSWER_FIGURE_CAPTION = re.compile(r"^\s*图\s*\d+")
+# 作答文本里的插图占位符（解析阶段尚未标注角色，可能带（题目配图）后缀）
+RE_ANSWER_IMAGE_PLACEHOLDER = re.compile(r"----(media/[^\n]+?)----(（题目配图）)?")
+
+
+def _strip_stem_lines_from_students(
+    students,
+    standard_items_for_alignment,
+    stem_image_digests: set[str] | None = None,
+    media_root: Path | None = None,
+) -> None:
+    """剔除考生作答里与题干重复的题目内容。
+
+    答卷文档里印着题目原文，按题切分后题干/选项/图注会混进 answer。这里：
+    1. 题干行（归一化后忽略空白与全半角标点差异）从作答中剔除；题干多行
+       被 Word 合并成一段时按子串去除。
+    2. 题干配图（空白卷同图或跨考生共享图）的占位符不进作答文本。
+    3. 题干配图的图注行（如“图2 数据表结构与数据”）随配图一起剔除。
+    考生自己作答的内容与题干不一致，不受影响。
+    """
+    targets: list[str] = []
+    seen: set[str] = set()
     for item in standard_items_for_alignment or []:
         if not isinstance(item, dict):
             continue
         for line in str(item.get("question_text") or "").splitlines():
             normalized_line = _normalized_answer_line(line)
-            if normalized_line:
-                stem_lines.add(normalized_line)
-    if not stem_lines:
+            # 过短的行（如“（1）”式编号）匹配范围太大，容易误伤作答
+            if len(normalized_line) >= 10 and normalized_line not in seen:
+                seen.add(normalized_line)
+                targets.append(normalized_line)
+    digest_set = stem_image_digests or set()
+    if not targets and not digest_set:
         return
+    targets.sort(key=len, reverse=True)
+
+    def _replace_placeholder(match: re.Match) -> str:
+        ref, marked = match.group(1), match.group(2)
+        if marked:
+            return ""
+        if not digest_set or media_root is None:
+            return match.group(0)
+        image_path = media_root / ref
+        if not image_path.is_file():
+            return match.group(0)
+        try:
+            digest = hashlib.md5(image_path.read_bytes()).hexdigest()
+        except OSError:
+            return match.group(0)
+        return "" if digest in digest_set else match.group(0)
+
     for student in students or []:
         if not isinstance(student, dict):
             continue
@@ -2440,13 +2552,35 @@ def _strip_stem_lines_from_students(students, standard_items_for_alignment) -> N
                 answer_text = str(sub.get("answer") or "")
                 if not answer_text:
                     continue
-                kept = []
-                for line in answer_text.splitlines():
-                    normalized_line = _normalized_answer_line(line)
-                    if normalized_line and normalized_line in stem_lines:
-                        continue  # 题干原文行：剔除
-                    kept.append(line)
-                cleaned = "\n".join(kept).strip()
+                cleaned = RE_ANSWER_IMAGE_PLACEHOLDER.sub(_replace_placeholder, answer_text)
+                removed_stem_image = cleaned != answer_text
+                lines = []
+                for line in cleaned.splitlines():
+                    if removed_stem_image and RE_ANSWER_FIGURE_CAPTION.match(line):
+                        continue
+                    lines.append(line)
+                cleaned = "\n".join(lines)
+                cleaned = _strip_spans_by_norm(cleaned, targets)
+                # 题干片段被剔除后常残留 “（”“：”“。” 这类纯标点行，一并清掉；
+                # 但 SQL 脚本里的 ");"、"--" 等纯标点行是原文有效语法，必须
+                # 原样保留，否则建表语句会残缺（Kingbase dump 只剩列名没有
+                # 右括号，2.1 结构分会被判错）。
+                original_punct = Counter(
+                    line.strip()
+                    for line in answer_text.splitlines()
+                    if not _normalized_answer_line(line)
+                )
+                kept_lines = []
+                for line in cleaned.splitlines():
+                    if not line.strip() or _normalized_answer_line(line):
+                        kept_lines.append(line)
+                        continue
+                    token = line.strip()
+                    if original_punct.get(token, 0) > 0:
+                        original_punct[token] -= 1
+                        kept_lines.append(line)
+                cleaned = "\n".join(kept_lines)
+                cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
                 if cleaned != answer_text:
                     sub["answer"] = cleaned
 
@@ -2844,7 +2978,16 @@ def process_package_documents(
 
     # 题干去重：答卷文档里印着题目原文，按题切分后题干行会混进各题作答；
     # 剔除与标准题干逐行重复的行，只保留考生自己写的内容
-    _strip_stem_lines_from_students(students, standard_items_for_alignment)
+    # 题干配图摘要集合先算：去题干阶段要据此把题干配图（及其图注）从作答文本里剔除
+    stem_image_digests = build_stem_image_digests(students, Path(output_dir))
+    # 题干去重：答卷文档里印着题目原文，按题切分后题干行会混进各题作答；
+    # 剔除与标准题干重复的内容、题干配图占位符与图注，只保留考生自己写的内容
+    _strip_stem_lines_from_students(
+        students,
+        standard_items_for_alignment,
+        stem_image_digests,
+        Path(output_dir) / "media",
+    )
 
     students.sort(key=_student_sort_key)
 
@@ -2855,7 +2998,6 @@ def process_package_documents(
     # 题干配图摘要集合：空白卷同图 ∪ 跨考生共享插图（≥2 名考生携带同一
     # 摘要即模板图）；标注写进占位符后的（）里，题节点 image_roles 供
     # 取证/展示层程序化区分。集合为空（空白卷与共享信号都缺失）时不标注。
-    stem_image_digests = build_stem_image_digests(students, Path(output_dir))
     if stem_image_digests:
         annotate_image_roles(students, Path(output_dir) / "media", stem_image_digests)
 

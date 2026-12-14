@@ -9,3 +9,7 @@ dist/
 media/
 tmp-test-parse/
 *.stackdump
+.ts-refactor/
+# 本地数据库转储与临时草稿脚本（含大文件），不入库
+backup/
+draft/

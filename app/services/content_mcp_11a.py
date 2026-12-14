@@ -43,7 +43,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from app.services.package_structure_recognition import extract_student_id
-from app.services.teacher_scoring_document_parser import xlsx_cell_rows
+from app.services.teacher_scoring_document_parser import convert_xls_to_xlsx, xlsx_cell_rows
 
 # ==================== 11 系抽取配置（可自行修改） ====================
 
@@ -62,8 +62,9 @@ FIELD_KEYWORDS: tuple[str, ...] = ("大模型名称", "大模型特点", "选择
 # 跳过的文件名前缀（Word/Excel 临时文件）
 SKIP_FILE_PREFIX: tuple[str, ...] = ("~$",)
 
-# 支持的答卷文档扩展名（.doc 需 Word 转换，暂不支持）
-SUPPORTED_SUFFIXES = {".docx", ".xlsx", ".xlsm"}
+# 支持的答卷文档扩展名：.xls（97-2003 老格式）由 Excel COM 转成 .xlsx 后
+# 读取；.doc 需 Word 转换，暂不支持
+SUPPORTED_SUFFIXES = {".docx", ".xlsx", ".xlsm", ".xls"}
 
 # ====================================================================
 
@@ -137,12 +138,23 @@ def _match_field(key: str) -> Optional[str]:
 
 
 def _read_xlsx_tables(path: Path) -> list[list[list[str]]]:
-    """读取 xlsx 全部工作表：[表][行][非空单元格文本]。
+    """读取 Excel 答卷全部工作表：[表][行][非空单元格文本]。
 
     Excel 答卷是稀疏网格（标签列位置不固定，如要求表挂在 B/C 列），
     按行压缩空单元格后交给通用字段匹配（关键字单元格 → 同行右侧
     第一个非空单元格为值）。
+    .xls（97-2003 老格式）openpyxl 读不了：先借本机 Excel 转成
+    .xlsx 再读，读取完删除临时文件；转换失败抛异常由调用方记 warning。
     """
+    if path.suffix.lower() == ".xls":
+        converted = convert_xls_to_xlsx(path)
+        try:
+            return [xlsx_cell_rows(converted)]
+        finally:
+            try:
+                converted.unlink()
+            except OSError:
+                pass
     return [xlsx_cell_rows(path)]
 
 
