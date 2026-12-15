@@ -29,7 +29,7 @@
     "mysql_user": "root",
     "mysql_password": "CHANGE_ME",
     "mysql_database": "mcp",
-    "auto_init_db": true
+    "auto_init_db": false
   },
   "jwt": {
     "secret_key": "CHANGE_ME_TO_A_LONG_RANDOM_VALUE"
