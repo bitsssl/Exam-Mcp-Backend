@@ -3,7 +3,7 @@
 包含：当前教师读取、科目/管理员访问条件、行级授权条件、
 路径参数 ID 解析、以及科目/考试/试卷包的归属校验查询。
 """
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from starlette.requests import Request
 
 from app.models.exam.biz_models import (
@@ -39,17 +39,27 @@ def _is_admin_condition(user_id):
 
 
 def _record_access_condition(model, user_id, subject_id_column=None):
-    """业务行按所属科目分配授权；没有科目字段的任务回退到创建者授权。"""
+    """业务行按所属科目分配授权，并在科目内按创建者隔离：
+    教师只能看到自己在已分配科目下创建的数据；没有科目字段的
+    任务回退到创建者授权。"""
     conditions = [_is_admin_condition(user_id)]
     subject_column = subject_id_column or getattr(model, "subject_id", None)
+    creator_column = getattr(model, "creator_id", None)
     if subject_column is not None:
-        conditions.append(subject_column.in_(
-            select(BizSubjectTeacher.subject_id).where(BizSubjectTeacher.teacher_id == int(user_id))
-        ))
-    else:
-        creator_column = getattr(model, "creator_id", None)
+        assigned_subjects = select(BizSubjectTeacher.subject_id).where(
+            BizSubjectTeacher.teacher_id == int(user_id)
+        )
         if creator_column is not None:
-            conditions.append(creator_column == int(user_id))
+            conditions.append(
+                and_(
+                    subject_column.in_(assigned_subjects),
+                    creator_column == int(user_id),
+                )
+            )
+        else:
+            conditions.append(subject_column.in_(assigned_subjects))
+    elif creator_column is not None:
+        conditions.append(creator_column == int(user_id))
     return or_(*conditions)
 
 
@@ -95,6 +105,7 @@ async def _get_owned_exam(db, user_id, subject_id, exam_id):
         select(BizExam).where(
             BizExam.id == exam_id,
             BizExam.subject_id == subject_id,
+            or_(_is_admin_condition(user_id), BizExam.creator_id == int(user_id)),
         )
     ).scalar_one_or_none()
 
@@ -114,6 +125,7 @@ def _get_owned_exam_sync(db, user_id, subject_id, exam_id):
         select(BizExam).where(
             BizExam.id == exam_id,
             BizExam.subject_id == subject_id,
+            or_(_is_admin_condition(user_id), BizExam.creator_id == int(user_id)),
         )
     ).scalar_one_or_none()
 

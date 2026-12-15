@@ -464,6 +464,17 @@ def build_grading_records_workbook(
                 if role_key.endswith("/" + image_name) or role_key == image_name
             ):
                 return ""
+        # 小题无插图清单时，看所在大题的解析插图角色：全部标注为"题目配图"
+        # （题干素材图随答题模板进入每名考生的解析结果）时，评阅派发上传的
+        # image_name 只是派发时误传的题干图，同样不作为考生截图输出
+        if is_sub_question and major in sub_majors:
+            major_entry = student_imgs.get(f"Q{major}") or student_imgs.get(major)
+            if major_entry:
+                _, major_roles = major_entry
+                if major_roles and all(
+                    role_val != "考生截图" for role_val in major_roles.values()
+                ):
+                    return ""
         screenshot_path = _resolve_screenshot_path(record)
         if screenshot_path:
             try:

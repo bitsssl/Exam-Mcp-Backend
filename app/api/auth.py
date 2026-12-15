@@ -111,6 +111,9 @@ async def login(request: Request):
         # 验证用户
         user = UserService.validate_login(username, password)
         if not user:
+            # 账号密码正确但已被禁用：给出明确提示，避免用户误以为密码错误
+            if UserService.is_account_disabled(username, password):
+                return error_response("该账号已被禁用，请联系管理员", code=403, http_status_code=403)
             return error_response("用户名或密码错误", code=401, http_status_code=401)
         
         # 生成JWT令牌

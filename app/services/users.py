@@ -9,6 +9,7 @@ from pytz import timezone
 
 from app.models.engine import get_db
 from app.models.modules.users import User, Tenant, UserTenant
+from app.utils.logging import mcp_logger
 
 
 class UserService:
@@ -287,6 +288,17 @@ class UserService:
                 return None
         except Exception as e:
             return None
+
+    @staticmethod
+    def is_account_disabled(username: str, password: str) -> bool:
+        """账号存在且密码正确但已被禁用时返回 True：登录失败时用于区分提示语。"""
+        try:
+            with get_db() as db:
+                query = select(User).where(User.username == username)
+                user = db.execute(query).scalar_one_or_none()
+                return bool(user and user.status != 'active' and user.check_password(password))
+        except Exception:
+            return False
 
 
 class TenantService:
