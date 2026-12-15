@@ -1,9 +1,16 @@
 {
   "cors": {
-    "origins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+    "origins": [
+      "http://localhost:5173",
+      "http://127.0.0.1:5173"
+    ],
     "credentials": true,
-    "methods": ["*"],
-    "headers": ["*"]
+    "methods": [
+      "*"
+    ],
+    "headers": [
+      "*"
+    ]
   },
   "api": {
     "prefix": "/api/v1/mcp",
@@ -21,7 +28,8 @@
     "mysql_port": 3306,
     "mysql_user": "root",
     "mysql_password": "CHANGE_ME",
-    "mysql_database": "mcp"
+    "mysql_database": "mcp",
+    "auto_init_db": true
   },
   "jwt": {
     "secret_key": "CHANGE_ME_TO_A_LONG_RANDOM_VALUE"

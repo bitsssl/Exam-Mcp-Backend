@@ -62,6 +62,9 @@ class Settings:
             "database", {}).get("mysql_password", "")
         self.MYSQL_DATABASE: str = config.get(
             "database", {}).get("mysql_database", "mcp")
+        # 启动时自动建表/迁移/种子数据（导入现成数据库备份的部署可设为 false 关闭）
+        self.AUTO_INIT_DB: bool = bool(
+            config.get("database", {}).get("auto_init_db", True))
 
         # 日志设置
         self.LOG_LEVEL: str = config.get("logging", {}).get("level", "info")

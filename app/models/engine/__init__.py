@@ -40,6 +40,11 @@ def get_db():
 
 def init_db():
     """初始化数据库，创建所有表"""
+    # 导入现成数据库备份部署时可在 config.json 设 database.auto_init_db=false，
+    # 跳过建表/迁移/种子数据，避免自动同步改动已交付的库结构
+    if not settings.AUTO_INIT_DB:
+        mcp_logger.info("database.auto_init_db=false，跳过数据库初始化（建表/迁移/种子数据）")
+        return
     # 导入所有模型以确保它们被注册到Base中
     from app.models.tools.tool_execution import ToolExecution  # noqa: F401
     # 导入MCP广场相关模型
