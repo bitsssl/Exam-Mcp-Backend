@@ -10,7 +10,7 @@ import importlib
 import tempfile
 import ast
 
-from sqlalchemy import select, update, delete, func
+from sqlalchemy import select, update, delete, func, extract
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
@@ -18,9 +18,11 @@ from app.models.engine import get_db
 from app.models.modules.mcp_modules import McpModule
 from app.models.modules.mcp_tool import McpTool
 from app.models.group.group import McpGroup
+from app.models.exam.biz_models import BizSubject
 from app.core.utils import now_beijing
 from app.utils.logging import mcp_logger
 from app.services.mcp_service.service_manager import service_manager
+from app.services.teacher_scoring.access import _subject_access_condition
 from app.utils.permissions import add_edit_permission
 from app.utils.http import PageParams, build_page_response
 from app.models.tools.tool_execution import ToolExecution
@@ -58,7 +60,17 @@ class MarketplaceService:
                 else:
                     category_id = condition.get("category_id")
                     query = query.where(McpModule.category_id == category_id)
-            
+
+            # 按考试科目筛选（"none" 表示未绑定科目的模块）
+            if condition and condition.get("subject_id"):
+                subject_value = condition.get("subject_id")
+                if subject_value == "none":
+                    query = query.where(McpModule.subject_id.is_(None))
+                else:
+                    query = query.where(
+                        McpModule.subject_id == int(subject_value)
+                    )
+
             # 按模板名称搜索
             if condition and condition.get("name"):
                 name_pattern = f'%{condition.get("name")}%'
@@ -71,7 +83,13 @@ class MarketplaceService:
                     pass
                 else:
                     query = query.where(McpModule.user_id == user_id)
-            
+
+            # 按创建年份筛选
+            if condition and condition.get("year"):
+                query = query.where(
+                    extract("year", McpModule.created_at) == int(condition.get("year"))
+                )
+
             # 非管理员用户只能看到自己创建的和公开的模块
             if not is_admin and user_id is not None:
                 query = query.where(
@@ -106,9 +124,28 @@ class MarketplaceService:
                     )
                 ).scalars().all()
                 groups = {g.id: g for g in group_list}
-            
+
+            # 获取科目信息
+            subject_ids = [m.subject_id for m in modules if m.subject_id]
+            subjects = {}
+            if subject_ids:
+                subject_list = db.execute(
+                    select(BizSubject).where(
+                        BizSubject.subject_id.in_(subject_ids)
+                    )
+                ).scalars().all()
+                subjects = {
+                    s.subject_id: {
+                        "subject_id": s.subject_id,
+                        "subject_name": s.subject_name,
+                    }
+                    for s in subject_list
+                }
+
             # 转换为字典并添加编辑权限
-            result_items = [m.to_dict(groups) for m in modules]
+            result_items = [
+                m.to_dict(groups, subjects) for m in modules
+            ]
             result_items = add_edit_permission(
                 result_items, user_id, is_admin
             )
@@ -118,7 +155,77 @@ class MarketplaceService:
                 total_count,
                 page_params
             )
-    
+
+    def list_subjects(
+        self,
+        user_id: Optional[int] = None,
+        is_admin: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """广场侧边栏科目列表（含各科目可见模块数，末尾附"通用评分服务"）
+
+        科目可见范围沿用阅卷模块的权限规则：
+        管理员看全部科目；普通用户只看被分配（biz_subject_teacher）的科目。
+        """
+        with get_db() as db:
+            # 可见性条件与 page_modules 保持一致：公开 或 本人创建
+            visibility = McpModule.is_public
+            if not is_admin and user_id is not None:
+                visibility = McpModule.is_public | (
+                    McpModule.user_id == user_id
+                )
+
+            if is_admin:
+                subject_rows = db.execute(
+                    select(BizSubject).order_by(BizSubject.created_at.desc())
+                ).scalars().all()
+            elif user_id is not None:
+                subject_rows = db.execute(
+                    select(BizSubject)
+                    .where(_subject_access_condition(user_id))
+                    .order_by(BizSubject.created_at.desc())
+                ).scalars().all()
+            else:
+                subject_rows = []
+
+            # 一次聚合查询拿到各科目的可见模块数
+            counts: Dict[int, int] = {}
+            subject_count_query = (
+                select(McpModule.subject_id, func.count())
+                .where(McpModule.subject_id.isnot(None))
+                .group_by(McpModule.subject_id)
+            )
+            if not is_admin:
+                subject_count_query = subject_count_query.where(visibility)
+            for subject_id_value, count_value in db.execute(subject_count_query):
+                counts[subject_id_value] = count_value
+
+            subjects = [
+                {
+                    "subject_id": subject.subject_id,
+                    "subject_no": subject.subject_no,
+                    "subject_name": subject.subject_name,
+                    "modules_count": counts.get(subject.subject_id, 0),
+                }
+                for subject in subject_rows
+            ]
+
+            # 未分类（subject_id 为空）的可见模块数
+            unassigned_query = (
+                select(func.count())
+                .select_from(McpModule)
+                .where(McpModule.subject_id.is_(None))
+            )
+            if not is_admin:
+                unassigned_query = unassigned_query.where(visibility)
+            unassigned_count = db.execute(unassigned_query).scalar() or 0
+            subjects.append({
+                "subject_id": "none",
+                "subject_no": "",
+                "subject_name": "通用评分服务",
+                "modules_count": unassigned_count,
+            })
+            return subjects
+
     def list_modules(
         self, category_id: Optional[int] = None, 
         user_id: Optional[int] = None, 
@@ -343,9 +450,12 @@ class MarketplaceService:
                     sys.modules[module_name] = temp_module
                     spec.loader.exec_module(temp_module)
                     
-                    # 查找所有函数
+                    # 查找所有函数：下划线前缀为模块内部函数，不注册为工具；
+                    # 且只保留本模块内定义的函数，排除 import 进来的函数
                     for name, obj in inspect.getmembers(temp_module):
-                        if inspect.isfunction(obj):
+                        if (inspect.isfunction(obj)
+                                and not name.startswith('_')
+                                and getattr(obj, '__module__', '') == temp_module.__name__):
                             # 解析函数签名
                             sig = inspect.signature(obj)
                             param_info = []
@@ -657,6 +767,7 @@ class MarketplaceService:
                 is_hosted=data.get("is_hosted", False),
                 repository_url=data.get("repository_url", ""),
                 category_id=data.get("category_id"),
+                subject_id=data.get("subject_id"),
                 code=data.get("code", ""),
                 config_schema=config_schema,
                 markdown_docs=data.get("markdown_docs", ""),
@@ -808,6 +919,7 @@ class MarketplaceService:
                     "is_hosted": source_module.is_hosted,
                     "repository_url": source_module.repository_url,
                     "category_id": source_module.category_id,
+                    "subject_id": source_module.subject_id,
                     "code": source_module.code,
                     "config_schema": source_module.config_schema,
                     "markdown_docs": source_module.markdown_docs,

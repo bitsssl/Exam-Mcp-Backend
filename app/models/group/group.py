@@ -40,11 +40,16 @@ class McpGroup(Base):
             "description": self.description,
             "icon": self.icon,
             "order": self.order,
-            "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S"),
-            "updated_at": self.updated_at.strftime("%Y-%m-%d %H:%M:%S"),
+            "created_at": self._fmt_time(self.created_at),
+            "updated_at": self._fmt_time(self.updated_at),
             "modules_count": modules_count,
             "user_id": self.user_id
         }
+
+    @staticmethod
+    def _fmt_time(value):
+        """时间字段可能为空（历史数据/脚本插入），序列化时兜底为空串。"""
+        return value.strftime("%Y-%m-%d %H:%M:%S") if value else ""
 
     def to_stat_dict(self):
         """获取分组统计信息

@@ -8,6 +8,7 @@ from datetime import datetime
 from app.models.engine import get_db
 from app.models.modules.mcp_modules import McpModule
 from app.models.group.group import McpGroup
+from app.models.exam.biz_models import BizSubject
 from app.utils.logging import mcp_logger
 from pytz import timezone
 from app.models.modules.users import Tenant, User
@@ -185,6 +186,73 @@ def auto_categorize_modules():
                 mcp_logger.info("没有找到可匹配的模块")
     except Exception as e:
         mcp_logger.error(f"自动分类模块失败: {str(e)}")
+        try:
+            db.rollback()
+        except Exception:  # 不使用裸except
+            pass
+
+
+def auto_assign_module_subjects():
+    """
+    自动把未绑定科目的模块按名称归入考试科目。
+
+    匹配规则：模块名称/描述中包含科目名（或科目编号）即归入该科目；
+    多个科目同时命中时取名称最长（最具体）的那个。只填 subject_id 为空的
+    模块，幂等可重复执行；不改动已有绑定。
+    """
+    try:
+        with get_db() as db:
+            unassigned_modules = db.execute(
+                select(McpModule).where(McpModule.subject_id.is_(None))
+            ).scalars().all()
+
+            if not unassigned_modules:
+                mcp_logger.info("没有需要绑定科目的模块")
+                return
+
+            subjects = db.execute(select(BizSubject)).scalars().all()
+            if not subjects:
+                mcp_logger.info("没有可用的科目，跳过科目自动归类")
+                return
+
+            # 候选匹配词：科目名 + 科目编号，记录归属科目
+            match_terms = []
+            for subject in subjects:
+                for term in (subject.subject_name, subject.subject_no):
+                    if term and term.strip():
+                        match_terms.append((term.strip().lower(), subject))
+
+            assigned_count = 0
+            now = datetime.now()
+            for module in unassigned_modules:
+                module_text = (
+                    (module.name or "") + " " +
+                    (module.description or "")
+                ).lower()
+
+                matched_subject = None
+                matched_len = 0
+                for term, subject in match_terms:
+                    if term in module_text and len(term) > matched_len:
+                        matched_len = len(term)
+                        matched_subject = subject
+
+                if matched_subject is not None:
+                    module.subject_id = matched_subject.subject_id
+                    module.updated_at = now
+                    assigned_count += 1
+                    mcp_logger.info(
+                        f"模块「{module.name}」自动归入科目"
+                        f"「{matched_subject.subject_name}」"
+                    )
+
+            if assigned_count > 0:
+                db.commit()
+                mcp_logger.info(f"成功自动绑定科目 {assigned_count} 个模块")
+            else:
+                mcp_logger.info("没有模块名称能匹配到任何科目")
+    except Exception as e:
+        mcp_logger.error(f"自动绑定科目失败: {str(e)}")
         try:
             db.rollback()
         except Exception:  # 不使用裸except

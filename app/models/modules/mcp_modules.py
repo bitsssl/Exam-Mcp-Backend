@@ -29,6 +29,7 @@ class McpModule(Base):
     is_hosted = Column(Boolean, default=False)  # 是否为托管模块
     repository_url = Column(String(200))  # 代码仓库地址
     category_id = Column(Integer, nullable=True, index=True)  # 分组ID
+    subject_id = Column(Integer, nullable=True, index=True)  # 考试科目ID（biz_subject.subject_id）
     created_at = Column(DateTime, default=now_beijing())
     updated_at = Column(DateTime, default=now_beijing())
     code = Column(Text)  # 模块代码
@@ -37,7 +38,11 @@ class McpModule(Base):
     user_id = Column(Integer, nullable=True, index=True)  # 创建者ID
     is_public = Column(Boolean, default=True)  # 是否公开，True为公开，False为私有
 
-    def to_dict(self, mcp_groups: Dict[int, 'McpGroup'] = None):
+    def to_dict(
+        self,
+        mcp_groups: Dict[int, 'McpGroup'] = None,
+        mcp_subjects: Dict[int, Dict] = None,
+    ):
         """转换为字典格式"""
 
         config_dict = {}
@@ -62,6 +67,11 @@ class McpModule(Base):
             "category_name": (
                 mcp_groups.get(self.category_id).name
                 if mcp_groups and self.category_id else None
+            ),
+            "subject_id": self.subject_id,
+            "subject_name": (
+                mcp_subjects.get(self.subject_id).get("subject_name")
+                if mcp_subjects and self.subject_id else None
             ),
             "created_at": self.created_at.strftime("%Y-%m-%d %H:%M:%S"),
             "updated_at": self.updated_at.strftime("%Y-%m-%d %H:%M:%S"),

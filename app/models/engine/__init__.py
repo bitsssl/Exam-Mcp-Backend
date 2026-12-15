@@ -70,7 +70,8 @@ def init_db():
     # 初始化基础数据
     from app.models.engine.init_data import (
         migrate_database, init_category_data,
-        auto_categorize_modules, init_demo_modules, init_admin_users
+        auto_categorize_modules, auto_assign_module_subjects,
+        init_demo_modules, init_admin_users
     )
 
     # 先执行数据库迁移，确保表结构正确
@@ -90,6 +91,9 @@ def init_db():
 
     # 自动对现有模块进行分类
     auto_categorize_modules()
+
+    # 自动把模块按名称归入考试科目（只填未绑定的，幂等）
+    auto_assign_module_subjects()
 
     # 初始化演示模块
     init_demo_modules()

@@ -51,6 +51,16 @@ async def list_modules(request: Request):
     return success_response(result)
 
 
+async def list_marketplace_subjects(request: Request):
+    """获取广场科目分类列表（按权限过滤，含模块数与未分类）"""
+    user_id, is_admin = get_user_info(request)
+    result = marketplace_service.list_subjects(
+        user_id=user_id,
+        is_admin=is_admin
+    )
+    return success_response(result)
+
+
 async def get_module(request: Request):
     """获取指定MCP模块的详情"""
     module_id = int(request.path_params["module_id"])
@@ -293,6 +303,7 @@ def get_router():
     """获取MCP广场路由"""
     routes = [
         Route("/modules", list_modules, methods=["GET"]),
+        Route("/subjects", list_marketplace_subjects, methods=["GET"]),
         Route("/modules/stat", stat_modules, methods=["POST"]),
         Route("/modules/page", page_modules, methods=["POST"]),
         Route("/modules/{module_id:int}", get_module, methods=["GET"]),

@@ -20,6 +20,7 @@ from app.models.engine import get_db
 from app.models.modules.mcp_modules import McpModule
 from app.models.modules.mcp_services import McpService, ServiceType
 from app.models.modules.users import User
+from sqlalchemy import extract
 from mcp.server.fastmcp import FastMCP
 from mcp.server.sse import SseServerTransport
 from mcp.server.streamable_http import StreamableHTTPServerTransport
@@ -1029,6 +1030,12 @@ class McpServiceManager:
             if condition.get("status"):
                 query = query.filter(McpService.status ==
                                      condition.get("status"))
+
+            # 按创建年份筛选
+            if condition.get("year"):
+                query = query.filter(
+                    extract("year", McpService.created_at) == int(condition.get("year"))
+                )
 
             if condition.get("user_id"):
                 query = query.filter(
