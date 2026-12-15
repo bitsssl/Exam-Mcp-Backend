@@ -192,66 +192,6 @@ async def logout(request: Request):
     return response
 
 
-async def register(request: Request):
-    """教师注册API。公开注册只能创建普通教师账号。"""
-    try:
-        data = await request.json()
-
-        if not data:
-            return error_response("无效的请求数据")
-
-        username = (data.get("username") or "").strip()
-        password = data.get("password") or ""
-        confirm_password = data.get("confirm_password") or ""
-        fullname = (data.get("fullname") or "").strip() or None
-        phone = (data.get("phone") or "").strip() or None
-        email = (data.get("email") or "").strip() or None
-
-        if not username or not password:
-            return error_response("用户名和密码不能为空")
-
-        if len(username) < 3:
-            return error_response("用户名长度至少为3个字符")
-
-        if len(password) < 6:
-            return error_response("密码长度至少为6个字符")
-
-        if confirm_password and password != confirm_password:
-            return error_response("两次输入的密码不一致")
-
-        if UserService.get_user_by_username(username):
-            return error_response("用户名已存在")
-
-        user = UserService.create_user(
-            username=username,
-            password=password,
-            fullname=fullname,
-            phone=phone,
-            email=email,
-            is_admin=False,
-            tenant_ids=[]
-        )
-
-        if not user:
-            return error_response("注册失败，请稍后重试")
-
-        return success_response({
-            "id": user.id,
-            "username": user.username,
-            "fullname": user.fullname,
-            "phone": user.phone,
-            "email": user.email,
-            "is_admin": user.is_admin,
-            "status": user.status
-        }, "注册成功", code=0)
-
-    except Exception as e:
-        mcp_logger.error(f"教师注册失败: {str(e)}")
-        return error_response(
-            "注册处理过程中发生错误", code=500, http_status_code=500
-        )
-
-
 async def get_current_user(request: Request):
     """获取当前登录用户信息"""
     # 从请求中获取用户信息
@@ -836,48 +776,6 @@ async def delete_tenant(request: Request):
         return error_response("处理请求时发生错误", code=500, http_status_code=500)
 
 
-async def import_platform_user(request: Request):
-    """导入第三方平台用户（仅管理员）"""
-    # 检查管理员权限
-    if not hasattr(request.state, 'user'):
-        return error_response("未登录", code=401, http_status_code=401)
-    
-    is_admin = request.state.user.get("is_admin", False)
-    if not is_admin:
-        return error_response("需要管理员权限", code=403, http_status_code=403)
-    
-    try:
-        data = await request.json()
-        
-        if not data:
-            return error_response("无效的请求数据")
-        
-        platform_type = data.get('platform_type')
-        authorization = data.get('authorization')
-        tenant_ids = data.get('tenant_ids', [])
-        
-        if not platform_type or not authorization:
-            return error_response("平台类型和认证信息不能为空")
-        
-        if platform_type != "egovakb":
-            return error_response("暂不支持该平台类型", code=400, http_status_code=400)
-        
-        # 导入用户
-        user_data = UserService.import_user_from_egovakb(authorization, tenant_ids)
-        
-        if not user_data:
-            return error_response("导入用户失败", code=500, http_status_code=500)
-        
-        # 获取成功消息或默认消息
-        message = user_data.get("message", "用户导入成功") 
-        
-        return success_response(user_data, message)
-        
-    except Exception as e:
-        mcp_logger.error(f"导入用户失败: {str(e)}")
-        return error_response("处理请求时发生错误", code=500, http_status_code=500)
-
-
 # JWT验证中间件已被AuthMiddleware替代，不再需要
 # async def auth_middleware(request: Request, call_next):
 #     """认证中间件，验证用户身份并设置scope信息"""
@@ -889,7 +787,6 @@ def get_router():
     """获取所有认证相关路由"""
     routes = [
         Route("/login", login, methods=["POST"]),
-        Route("/register", register, methods=["POST"]),
         Route("/logout", logout, methods=["POST"]),
         Route("/current-user", get_current_user, methods=["GET"]),
         Route("/avatars/{filename}", get_user_avatar, methods=["GET"]),
@@ -905,7 +802,6 @@ def get_router():
         Route("/tenants", create_tenant, methods=["POST"]),
         Route("/tenants/{tenant_id:int}", update_tenant, methods=["PUT"]),
         Route("/tenants/{tenant_id:int}", delete_tenant, methods=["DELETE"]),
-        Route("/import-platform-user", import_platform_user, methods=["POST"]),
     ]
     
     return routes 

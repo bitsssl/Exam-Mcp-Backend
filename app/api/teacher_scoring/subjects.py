@@ -161,10 +161,12 @@ async def subject_detail(request: Request):
 
 
 async def create_subject(request: Request):
-    """创建科目。"""
+    """创建科目（仅管理员）。"""
     user, error = _current_teacher(request)
     if error:
         return error
+    if not user.get("is_admin"):
+        return error_response("仅管理员可创建科目", code=403, http_status_code=403)
 
     data = await request.json()
     payload, payload_error = _parse_subject_payload(data)
@@ -209,10 +211,12 @@ async def create_subject(request: Request):
 
 
 async def update_subject(request: Request):
-    """修改当前教师创建的科目。"""
+    """修改科目（仅管理员）。"""
     user, error = _current_teacher(request)
     if error:
         return error
+    if not user.get("is_admin"):
+        return error_response("仅管理员可修改科目", code=403, http_status_code=403)
 
     subject_id, subject_id_error = _get_subject_id(request)
     if subject_id_error:
@@ -262,10 +266,12 @@ async def update_subject(request: Request):
 
 
 async def delete_subject(request: Request):
-    """删除当前教师创建的科目。"""
+    """删除科目（仅管理员）。"""
     user, error = _current_teacher(request)
     if error:
         return error
+    if not user.get("is_admin"):
+        return error_response("仅管理员可删除科目", code=403, http_status_code=403)
 
     subject_id, subject_id_error = _get_subject_id(request)
     if subject_id_error:

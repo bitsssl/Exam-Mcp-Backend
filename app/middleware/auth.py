@@ -36,7 +36,6 @@ class AuthMiddleware(BaseHTTPMiddleware):
         # API相关公开路径
         self.public_api_paths = [
             "/auth/login", 
-            "/auth/register",
             "/docs",
             "/redoc",
             "/openapi.json"
