@@ -241,9 +241,7 @@ async def create_package(request: Request):
 
             saved_path, relative_file_path = await _save_package_file(
                 package_file,
-                user["user_id"],
-                subject_id,
-                exam_id,
+                exam.exam_name,
             )
             if not saved_path:
                 return error_response("试卷包文件保存失败")

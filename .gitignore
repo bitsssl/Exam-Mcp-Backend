@@ -6,7 +6,7 @@ mcp.db*
 data/
 log/
 dist/
-media/
+material/
 tmp-test-parse/
 *.stackdump
 .ts-refactor/

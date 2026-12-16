@@ -96,8 +96,7 @@ async def grade_with_mcp(request: Request):
         return error_response("缺少题目内容", code=400, http_status_code=400)
     safe_student_no = _safe_upload_name(student_no)
     relative_base_folder = (
-        Path("media")
-        / "teacher_scoring"
+        Path("material")
         / "temp_grading"
         / str(user["user_id"])
     )
@@ -307,8 +306,7 @@ async def grade_batch_with_mcp(request: Request):
             images[field] = {"bytes": await image.read(), "filename": image.filename}
 
     relative_base_folder = (
-        Path("media")
-        / "teacher_scoring"
+        Path("material")
         / "temp_grading"
         / str(user["user_id"])
     )
@@ -436,8 +434,7 @@ async def grade_batch_with_mcp_async(request: Request):
             images[field] = {"bytes": await image.read(), "filename": image.filename}
 
     relative_base_folder = (
-        Path("media")
-        / "teacher_scoring"
+        Path("material")
         / "temp_grading"
         / str(user["user_id"])
     )

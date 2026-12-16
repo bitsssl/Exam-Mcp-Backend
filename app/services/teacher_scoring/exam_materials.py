@@ -17,6 +17,7 @@ from app.models.exam.biz_models import BizExam, BizLocalExamPackage
 from app.services.paper_structure_builder import parse_blank_paper
 from app.services.teacher_scoring.common import _save_upload_file_stream
 from app.services.teacher_scoring.schema_patches import _ensure_exam_blank_paper_column
+from app.services.teacher_scoring.storage import _exam_base_dir
 from app.services.teacher_scoring_document_parser import WORD_SUFFIXES as DOCUMENT_WORD_SUFFIXES
 from app.utils.logging import mcp_logger
 
@@ -31,7 +32,7 @@ def _safe_material_relative_name(name: str) -> str:
     return "/".join(parts)
 
 
-async def _save_exam_material_files(form, user_id: int, subject_id: int) -> str | None:
+async def _save_exam_material_files(form, exam_name) -> str | None:
     """保存考试素材文件夹（表单 material_files 多文件，文件名携带相对路径）。
 
     返回素材文件夹相对 MCP_BASE_DIR 的目录路径；表单未携带素材文件时返回
@@ -42,15 +43,7 @@ async def _save_exam_material_files(form, user_id: int, subject_id: int) -> str 
     if not uploads:
         return None
 
-    folder = (
-        Path(settings.MCP_BASE_DIR)
-        / "media"
-        / "teacher_scoring"
-        / "exams"
-        / str(user_id)
-        / str(subject_id)
-        / f"material_{uuid4().hex}"
-    )
+    folder = _exam_base_dir(exam_name) / f"material_{uuid4().hex}"
     saved = 0
     for upload_file in uploads:
         relative = _safe_material_relative_name(upload_file.filename)

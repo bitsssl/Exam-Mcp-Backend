@@ -47,19 +47,22 @@ def _build_local_package_final_dir(db, local_package_id: int) -> Path:
     return LOCAL_PACKAGE_DATA_DIR / exam_segment / f"{package_segment}_{local_package_id}"
 
 
-async def _save_exam_file(upload_file, user_id, subject_id, file_type):
+def _exam_base_dir(exam_name) -> Path:
+    """考试级文件存储根：material/<考试名>/。
+
+    目录名按创建的考试名称组织，仅供人工辨识；所有路径解析都读
+    biz_exam 里的相对路径字段，考试改名不影响已存文件的访问。
+    """
+    segment = _sanitize_storage_segment(exam_name, "未命名考试")
+    return Path(settings.MCP_BASE_DIR) / "material" / segment
+
+
+async def _save_exam_file(upload_file, file_type, exam_name):
     if not upload_file or not getattr(upload_file, "filename", None):
         return None
 
     safe_name = _safe_upload_name(upload_file.filename)
-    save_dir = (
-        Path(settings.MCP_BASE_DIR)
-        / "media"
-        / "teacher_scoring"
-        / "exams"
-        / str(user_id)
-        / str(subject_id)
-    )
+    save_dir = _exam_base_dir(exam_name)
     save_dir.mkdir(parents=True, exist_ok=True)
 
     saved_name = f"{file_type}_{uuid4().hex}_{safe_name}"
@@ -84,20 +87,12 @@ def _remove_exam_file(relative_path: str | None) -> None:
         candidate.unlink()
 
 
-async def _save_package_file(upload_file, user_id, subject_id, exam_id):
+async def _save_package_file(upload_file, exam_name):
     if not upload_file or not getattr(upload_file, "filename", None):
         return None, None
 
     safe_name = _safe_upload_name(upload_file.filename)
-    save_dir = (
-        Path(settings.MCP_BASE_DIR)
-        / "media"
-        / "teacher_scoring"
-        / "packages"
-        / str(user_id)
-        / str(subject_id)
-        / str(exam_id)
-    )
+    save_dir = _exam_base_dir(exam_name)
     save_dir.mkdir(parents=True, exist_ok=True)
 
     saved_name = f"package_{uuid4().hex}_{safe_name}"

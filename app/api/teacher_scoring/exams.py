@@ -145,17 +145,15 @@ async def create_exam(request: Request):
 
             blank_paper_path = await _save_exam_file(
                 blank_paper,
-                user["user_id"],
-                subject_id,
                 "blank_paper",
+                exam_name,
             )
             answer_key_path = await _save_exam_file(
                 answer_key,
-                user["user_id"],
-                subject_id,
                 "answer_key",
+                exam_name,
             )
-            material_path = await _save_exam_material_files(form, user["user_id"], subject_id)
+            material_path = await _save_exam_material_files(form, exam_name)
 
             exam = BizExam(
                 subject_id=subject_id,
@@ -250,15 +248,13 @@ async def update_exam(request: Request):
 
             blank_paper_path = await _save_exam_file(
                 blank_paper,
-                user["user_id"],
-                subject_id,
                 "blank_paper",
+                exam_name,
             )
             answer_key_path = await _save_exam_file(
                 answer_key,
-                user["user_id"],
-                subject_id,
                 "answer_key",
+                exam_name,
             )
 
             exam.exam_name = exam_name
@@ -277,7 +273,7 @@ async def update_exam(request: Request):
                 exam.answer_key_path = answer_key_path
             # 素材文件夹：表单携带 material_files 时整体替换（旧目录删除）；
             # 带 remove_material_folder 标志时移除已保存素材；都未携带时保持不变
-            material_path = await _save_exam_material_files(form, user["user_id"], subject_id)
+            material_path = await _save_exam_material_files(form, exam_name)
             if material_path:
                 old_material_path = getattr(exam, "material_path", None)
                 exam.material_path = material_path
