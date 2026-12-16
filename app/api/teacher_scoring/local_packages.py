@@ -315,6 +315,12 @@ async def get_local_package_results_data(request: Request):
         return error_response("结果类型不正确", code=400, http_status_code=400)
     requested_student_no = (request.query_params.get("student_no") or "").strip()
     requested_standard_id = _to_int_or_none(request.query_params.get("standard_id"))
+    # 导出场景：一次性返回全部考生解析树（轮询载荷只带首位考生，见 collector）
+    include_answer_json = (request.query_params.get("include_answer_json") or "").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
 
     try:
         payload = await collect_local_package_results_data(
@@ -325,6 +331,7 @@ async def get_local_package_results_data(request: Request):
             mode=mode,
             requested_student_no=requested_student_no,
             requested_standard_id=requested_standard_id,
+            include_answer_json=include_answer_json,
         )
     except ScoringActionError as exc:
         return error_response(exc.message, code=exc.code, http_status_code=exc.http_status_code)

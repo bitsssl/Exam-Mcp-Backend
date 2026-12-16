@@ -41,6 +41,7 @@ async def collect_local_package_results_data(
     mode,
     requested_student_no,
     requested_standard_id,
+    include_answer_json: bool = False,
 ):
     """组装试阅/正式结果页载荷；考试或试卷包不存在时抛 ScoringActionError。"""
     _ensure_local_package_schema()
@@ -124,15 +125,30 @@ async def collect_local_package_results_data(
                     ) or {},
                 }
             else:
-                students = [{"student_no": student_no} for student_no in roster_student_nos]
-                if not requested_student_no:
-                    # The first parsed answer provides question labels/text for the page.
-                    sample_student = {
-                        "student_no": roster_student_nos[0],
-                        "answer_json": get_student_answer_json(
-                            db, package_row.local_package_id, roster_student_nos[0]
-                        ) or {},
-                    }
+                if include_answer_json and not requested_student_no:
+                    # 导出场景：一次性返回全部考生的解析树。轮询载荷只带首位
+                    # 考生（见下方 sample_student），否则导出时非首位考生拿不到
+                    # 本人解析、题目树回退共享结构导致 images/answer 串到首位
+                    students = [
+                        {
+                            "student_no": student_no,
+                            "answer_json": get_student_answer_json(
+                                db, package_row.local_package_id, student_no
+                            )
+                            or {},
+                        }
+                        for student_no in roster_student_nos
+                    ]
+                else:
+                    students = [{"student_no": student_no} for student_no in roster_student_nos]
+                    if not requested_student_no:
+                        # The first parsed answer provides question labels/text for the page.
+                        sample_student = {
+                            "student_no": roster_student_nos[0],
+                            "answer_json": get_student_answer_json(
+                                db, package_row.local_package_id, roster_student_nos[0]
+                            ) or {},
+                        }
         else:
             parsed_students = db.scalar(
                 select(BizLocalExamPackage.parsed_students).where(
@@ -151,6 +167,10 @@ async def collect_local_package_results_data(
                 ).strip()
                 if not student_no:
                     continue
+                if include_answer_json and not requested_student_no:
+                    # 导出场景：旧列兜底分支同样逐考生带解析树
+                    students.append({"student_no": student_no, "answer_json": item})
+                    continue
                 students.append({"student_no": student_no})
                 if requested_student_no and student_no == requested_student_no:
                     sample_student = {"student_no": student_no, "answer_json": item}
@@ -166,7 +186,10 @@ async def collect_local_package_results_data(
             known_student_nos = {item["student_no"] for item in students}
             for student_no in sorted(assignment_student_json):
                 if student_no and student_no not in known_student_nos:
-                    students.append({"student_no": student_no})
+                    entry = {"student_no": student_no}
+                    if include_answer_json:
+                        entry["answer_json"] = assignment_student_json.get(student_no) or {}
+                    students.append(entry)
         elif not sample_student and requested_student_no in assignment_student_json:
             sample_student = {
                 "student_no": requested_student_no,
